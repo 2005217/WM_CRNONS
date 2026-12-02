@@ -1,0 +1,33 @@
+WM_CRONOS — third-party notice
+================================
+
+This repository is a modified copy of:
+
+    Longitudinal4DMed
+    https://github.com/MIC-DKFZ/Longitudinal4DMed
+    Copyright (c) German Cancer Research Center (DKFZ) and contributors
+    License: Apache License 2.0  (see license.txt)
+
+Pinned upstream commit:
+
+    856a1360dcbdb1e89fb9c847b3cc28748b7dc11f
+    2026-10-02  "readme update and CronosFlex"
+
+The first commit of this repository ("vendor: CRONOS ...") contains the
+upstream source tree byte-for-byte. Its git tree hash is identical to the
+upstream one:
+
+    79fc7c5930f72c08e3a769a97f3f0d958af598c1   (upstream HEAD^{tree})
+
+Consequence: once the `upstream` remote has been fetched, the command
+
+    git diff upstream/main --stat
+
+prints exactly and only our modifications, with no vendoring noise. That is
+deliberate — it is the patch surface we will report on.
+
+Modifications made by this project are listed in WMGL.md ("Our changes") and
+in the git log. Apache-2.0 section 4(b) (carry prominent notices of modified
+files) is satisfied by that list plus the per-commit history.
+
+Files added by us (not part of upstream) are marked in WMGL.md as well.

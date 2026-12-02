@@ -2,3 +2,29 @@
 /checkpoints/
 /src/runs/
 /src/methods/checkpoints/
+
+# === WM_CRONOS additions ===
+# data is never committed; only the README describing the layout
+/data/*
+!/data/README.md
+*.npy
+*.npz
+*.nii
+*.nii.gz
+
+# model outputs / checkpoints
+/outputs/
+/runs/
+*.pt
+*.pth
+*.ckpt
+
+# python
+__pycache__/
+*.py[cod]
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
