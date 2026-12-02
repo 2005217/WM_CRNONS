@@ -61,28 +61,43 @@ $DATASET_LOCATION/
   - `segmentation` float32 `(96, 96, 64)`
   - `week`         int，采集时间，单位**周**
 
-### 生成方式（官方脚本）
+### 生成方式
+
+**我们不用上游的 `lumiere_prepare.py`**（它读 `images_registered/`，那份分发我们没有）。
+用 `tools/lumiere_atlas_to_npy.py` 从 Figshare 原始包转：
 
 ```bash
-export DATASET_LOCATION=/path/to/data
-python src/data_loaders/lumiere_prepare.py
+# 体检（不转换）
+python tools/lumiere_atlas_to_npy.py --src ~/llc/wmgl/data/lumiere_atlas --list
+
+# 转换（单通道 CT1，默认 70/15/15 病人级划分）
+python tools/lumiere_atlas_to_npy.py --src ~/llc/wmgl/data/lumiere_atlas \
+    --out ~/llc/wmgl/data/lumiere_cronos --modality ct1
+
+export DATASET_LOCATION=~/llc/wmgl/data/lumiere_cronos
 ```
 
-它期望的原始布局：
+源数据要哪些文件、怎么从旧机器拷过来，见 [docs/LUMIERE_COPY.md](docs/LUMIERE_COPY.md)。
+产出的 npy **上游 `LumiereDataset` 直接能读**（`tools/_selftest_loader_contract.py` 钉住）。
+
+上游自己期望的原始布局（我们不用，留作对照）：
 
 ```
-$DATASET_LOCATION/lumiere/Lumiere/patients.json
-$DATASET_LOCATION/lumiere/Lumiere/images_registered/<Patient-Timepoint>/<Patient-Timepoint>_0000.nii.gz
-$DATASET_LOCATION/lumiere/Lumiere/segmentations_registered/<Patient-Timepoint>.nii.gz
-$DATASET_LOCATION/lumiere/Lumiere/ratings.csv     # 文件在，代码没用（见 lumiere_prepare.py 注释）
+lumiere/Lumiere/patients.json
+lumiere/Lumiere/images_registered/<Patient-Timepoint>/<Patient-Timepoint>_0000.nii.gz
+lumiere/Lumiere/segmentations_registered/<Patient-Timepoint>.nii.gz
+lumiere/Lumiere/ratings.csv     # 文件在，代码没用（见 lumiere_prepare.py 注释）
 ```
 
-### 两个必须先知道的设定
+### 三个必须先知道的设定
 
-- **全脑重采样**到 `RESIZE_SHAPE = (96, 96, 64)`（`zoom` 到目标尺寸），不是病灶框。
+- **全脑重采样**到 `RESIZE_SHAPE = (96, 96, 64)`，不是病灶框。
   我们的 `data_v4crop` 是病灶中心 160³，FOV 不同，**不能直接混用**。
-- **划分是写死的固定数量**：`cases[:50]` 训练 / `[50:60]` 验证 / `[60:]` 测试
-  （`lumiere_prepare.py:82-84`）。病人数变了必须改，否则 val/test 数量会失控。
+- **上游的划分是写死的固定数量**：`cases[:50] / [50:60] / [60:]`
+  （`lumiere_prepare.py:82-84`）。我们不知道他们的病人排序，所以转换脚本用病人级 70/15/15
+  （`--split cronos` 可模拟上游计数）。
+- **`cronos` 只吃单通道**（`in_channels = num_context`，输入是 `T·C` 通道 → C 必须为 1）。
+  四个模态要一起用必须换 `cronos_flex`，见 [docs/METHODS.md](docs/METHODS.md)。
 
 ### Loader 内部还会做两件事（`lumiere_loader.py`）
 
@@ -100,16 +115,16 @@ $DATASET_LOCATION/lumiere/Lumiere/ratings.csv     # 文件在，代码没用（�
 ## 4. 跑通
 
 ```bash
-export DATASET_LOCATION=/path/to/data
+export DATASET_LOCATION=~/llc/wmgl/data/lumiere_cronos
 
-# 1) 生成 npy（需要原始 LUMIERE)
-python src/data_loaders/lumiere_prepare.py
-
-# 2) 训练
+# 训练（单通道基线）
 python src/train.py --config configs/lumiere.yaml
 
-# 3) 评测
-python src/eval.py --help
+# 四模态（需要 loader 吐 C=4，见 docs/METHODS.md）
+python src/train.py --config configs/lumiere.yaml --model_type cronos_flex
+
+# 评测
+python src/eval.py --ckpts <ckpt.pt> --split test
 ```
 
 不带真实数据的安装自检：
@@ -126,22 +141,22 @@ python src/train.py --dummy --device cpu --debug
 （等价于 GPU 激活占用），再加上 fp32 权重 + 梯度 + AdamW 两矩（16 B/参数）。
 这是**精确计数**，不是估算；在 CPU 上就能跑，不占显卡。
 
-配置：`ConditionedUNet(dim=(8,96,96,64), num_channels=32, num_res_blocks=1, channel_mult=[1,1,2,4])`，
-即 `configs/lumiere.yaml` 的 `model_type: cronos` + `base_channels: 32`。
+配置：输入统一 `(8 帧, 96×96×64)`、`feature_size/base_channels = 32`、fp32。
 
-| 项 | 数值 |
-|---|---|
-| 参数量 | **7.80 M** |
-| 输入 | B × 8 帧 × 1 通道 × 96×96×64，fp32 |
-| 反向激活 B=1 | 3.77 GB |
-| 反向激活 B=2 | 7.52 GB |
-| 反向激活 B=4 | 15.00 GB |
-| 参数+梯度+Adam 固定开销 | 0.12 GB |
-| **训练总占用 B=2** | **≈ 7.6 GB** |
-| **训练总占用 B=4** | **≈ 15.1 GB** |
+| 模型 | 参数量 | B=1 | B=2 | B=4 |
+|---|---|---|---|---|
+| **`cronos`**（单通道，`dim=(8,96,96,64)`，`channel_mult=[1,1,2,4]`） | 7.80 M | 3.9 GB | **7.6 GB** | 15.1 GB |
+| **`cronos_flex`** C=1 | 2.13 M | 13.5 GB | 26.9 GB ❌ | — |
+| **`cronos_flex`** C=4 | 2.14 M | 13.5 GB | 27.0 GB ❌ | — |
+| **`latent_fm`** Phase 1（AE） | 1.06 M | 0.31 GB | 0.60 GB | — |
 
-结论：23 GB 卡上 `batch_size: 2` 只占约 1/3，`4` 也安全；再往上才需要混合精度。
-实际峰值还要加 CUDA context 与碎片，留 1–2 GB 余量。
+结论：
+
+- **`cronos`** 在 23 GB 上 `batch_size: 2` 只占约 1/3，`4` 也安全；再往上才需要混合精度。
+  实际峰值还要加 CUDA context 与碎片，留 1–2 GB 余量。
+- **`cronos_flex`** 参数只有 1/4，但激活是 3.5 倍 —— 它把 8 帧各跑一遍**全分辨率** UNet。
+  23 GB 上**只能 batch 1**；想省就减 `num_context`。
+- **`latent_fm`** 最省（0.3 GB），因为它只在 96³ 上跑一个 1 M 的 conv AE。
 
 两个补充：
 
@@ -153,14 +168,17 @@ python src/train.py --dummy --device cpu --debug
 服务器上复核：
 
 ```bash
-python probes/vram_probe_cronos.py --device cuda
+python probes/vram_probe_cronos.py --device cuda    # cronos
+python probes/vram_probe_flex.py                    # cronos_flex / latent_fm
 ```
 
 ---
 
 ## 6. Our changes（相对 upstream `856a136`）
 
-**基线阶段 `src/` 一行未改**，只新增下列文件：
+**基线阶段 `src/`、`configs/`、`laugen/`、`assets/` 逐字节未改**（子树 tree hash 与上游相同）。
+
+新增的文件：
 
 | 文件 | 作用 |
 |---|---|
@@ -168,8 +186,20 @@ python probes/vram_probe_cronos.py --device cuda
 | `WMGL.md` | 本文件 |
 | `docs/UPSTREAM.md` | 上游 pin、同步命令、镜像、本机网络实测 |
 | `docs/GITHUB.md` | 推送到我们自己 GitHub 的步骤（已完成，留作换机器参考） |
+| `docs/METHODS.md` | **上游四种方法的代码级对比**（CRONOS / CRONOSFlex / LatentFM / LAUGEN）+ 实测显存/参数 |
+| `docs/LUMIERE_COPY.md` | 拷 LUMIERE 原始数据要哪些文件、命令、期望数量 |
 | `data/README.md` | 数据目录约定（数据不入库） |
-| `probes/vram_probe_cronos.py` | 服务器显存实测脚本 |
+| `tools/lumiere_atlas_to_npy.py` | LUMIERE 原始包（Figshare）→ CRONOS 的 3 个 npy，`src/` 零改动 |
+| `tools/_selftest_lumiere_prepare.py` | 转换脚本自测（inspect / convert / clip / limit） |
+| `tools/_selftest_loader_contract.py` | 用**上游真实的** `LumiereDataset` 验证我们产的 npy 能被读 |
+| `probes/vram_probe_cronos.py` | `cronos` 显存实测（GPU） |
+| `probes/vram_probe_flex.py` | `cronos_flex` / `latent_fm` 显存与参数量实测 |
+
+被改写的文件（唯一一个）：
+
+| 文件 | 原内容 |
+|---|---|
+| `README.md` | 上游的项目介绍 → 换成我们自己的项目说明。原文逐字保留在 `docs/UPSTREAM_README.md` |
 
 以后每改一处 `src/`，都在这里追加一行，并保证与 `git diff upstream/main` 一致：
 
@@ -190,13 +220,16 @@ git diff upstream/main --stat
 
 ## 7. 待办
 
-1. `src/data_loaders/mu_prepare.py`（+ loader 分支）：把 MU 转成 §3 的同格式 npy
-2. 服务器跑 `probes/vram_probe_cronos.py`，确认 23 GB 上的实际峰值
+1. **拷数据**（`docs/LUMIERE_COPY.md`）→ 跑 `tools/lumiere_atlas_to_npy.py --list` 确认 91 病人 / 599 时点
+2. 服务器跑 `probes/vram_probe_cronos.py --device cuda`，确认 23 GB 上的实际峰值
 3. 冒烟：`python src/train.py --dummy --device cpu --debug`
 4. 真实数据跑通 baseline，同时记录两组数字：
-   - `LCI` = 直接复制最后一帧（`src/methods/linear_interpolation.py`，是仓库里的一等方法）
+   - `LCI` = 直接复制最后一帧（`methods/linear_interpolation.py` 是仓库里的一等方法，
+     验证时由 `utils/validation_utils.py:43 get_last_context_image_baseline()` 自动算）
    - CRONOS 模型本身
-5. 再定要加的那个模块
+5. 四模态：改 loader 让 `context` 变成 `(T, C, D, H, W)`，跑 `--model_type cronos_flex`（C=4，B=1）
+6. MU 数据源确认：有没有裁剪前的**全脑**配准原图。没有的话第一阶段只在 LUMIERE 上做
+7. 再定要加的那个模块（**一次只加一个**，用 `a ≡ 0` 消融逐位复现 baseline）
 
 ---
 
@@ -208,8 +241,15 @@ git diff upstream/main --stat
   但它被一路传到 backbone（`xt = [xt, batch_x['conditioning']]` →
   `ConditionedUNet.forward(t, x)` → `super().forward(t, x[0], y=x[1])`）。
   **这是一条已经铺好、但空着的条件输入通道。**
-- 推理时 `cronos.py:210` 对 8 帧输出取平均 `traj[-1].mean(dim=1)`。
+- **`cronos_flex` 的对应位置是硬拒绝**：`per_frame_unet.py:198` 里
+  `if cond is not None: raise ValueError('PerFrameUNet has no conditioning input')`。
+  也就是说 flex 更灵活的是**通道和编码器**，条件输入反而更封闭。
+- 推理时 `cronos.py:210` 对 8 帧输出取平均 `traj[-1].mean(dim=1)`；
+  `cronos_flex` 的 `aggregate='auto'` 是"ODE 用 mean、SDE 用 last"。
 - 时间条件不是标量：`cronos.py:121-122` 把 flow-time `t` 映射成**逐帧的绝对采集周次插值**，
   即 CRONOS 的 "continuous time"。副作用是 Δt 是隐式的。
 - backbone 是可插拔注册表（`src/methods/fm_utils/backbones.py:112`）：
-  `cond_unet / dit / convlstm / mednext`。
+  `cond_unet / dit / convlstm / mednext`；`cronos_flex` 走另一条
+  `build_frame_encoder`（`conv` / `resenc`）。
+- `GradientAccumulation` 在 `step1`/`step3` 的 import 里出现过但**从未被调用**——
+  上游没有实现梯度累积。
