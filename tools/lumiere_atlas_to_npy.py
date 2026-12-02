@@ -81,8 +81,6 @@ MAX_WEEK = 255                   # upstream lumiere_loader.py:24 (times/255)
 ATLAS_MODALITIES = ('ct1', 't1', 't2', 'flair')
 LABELS = (0, 1, 2, 3)
 
-_TPS = re.compile(r'Imaging/(Patient-\d+)/(week-[^/]+)/')
-
 
 # ---------------------------------------------------------------- source access
 class _Source:
@@ -122,13 +120,46 @@ class _DirSource(_Source):
         return (self.base / name).read_bytes()
 
 
+class _TarSource(_Source):
+    """`.tar` / `.tar.gz` / `.tgz` —— 边读边解，不落地。
+
+    有人会把 atlas 子树单独打成一个 tar.gz（比 32 GB 的 zip 小得多），
+    支持这个格式就不用先解压一遍、占双份磁盘。
+    """
+
+    _SUFFIXES = ('.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tar.xz')
+
+    def __init__(self, path):
+        import tarfile
+        self.path = path
+        self._tf = tarfile.open(path, 'r:*')
+        self._members = {m.name.rstrip('/'): m for m in self._tf.getmembers()
+                         if m.isfile()}
+        self._names = set(self._members)
+
+    def names(self):
+        return self._names
+
+    def read(self, name):
+        fh = self._tf.extractfile(self._members[name])
+        if fh is None:
+            raise KeyError(f'{name} is not a regular file in the tar')
+        return fh.read()
+
+    def close(self):
+        self._tf.close()
+
+
 def open_source(path):
     p = Path(path).expanduser()
+    low = p.name.lower()
+    if p.is_file() and any(low.endswith(s) for s in _TarSource._SUFFIXES):
+        return _TarSource(p)
     if p.is_file() and p.suffix.lower() == '.zip':
         return _ZipSource(p)
     if p.is_dir():
         return _DirSource(p)
-    raise FileNotFoundError(f'no such zip or directory: {p}')
+    raise FileNotFoundError(f'no such tar/zip/directory: {p}')
 
 
 def _nib_load(src, name, tmpdir):
@@ -173,31 +204,60 @@ def resize_seg(seg):
 
 
 # ------------------------------------------------------------------- discovery
-def list_timepoints(src):
-    """[(patient, week_dir, week_int)] sorted by patient then week."""
-    seen = {}
+_MOD_RE = re.compile(r'(?:^|/)(ct1|t1|t2|flair)_skull_strip\.nii\.gz$', re.I)
+_SEG_RE = re.compile(r'(?:^|/)(seg_mask|segmentation|seg)\.nii\.gz$', re.I)
+_BRAIN_RE = re.compile(r'(?:^|/)(brain_mask|mask)\.nii\.gz$', re.I)
+_PID_RE = re.compile(r'(Patient[-_]?\d+)', re.I)
+_WEEK_RE = re.compile(r'week[-_]?(\d+)', re.I)
+
+
+def index_timepoints(src):
+    """{(pid, wdir, week): {'mods': {mod: path}, 'seg': path|None, 'brain': path|None}}
+
+    不假设任何固定的目录层级：只要路径里同时有病人编号和 `week-NNN`，
+    就把同一目录下的 `<mod>_skull_strip.nii.gz` / `seg_mask.nii.gz` 归到那个时点。
+    这样上游那份 `Imaging/<pid>/<week>/DeepBraTumIA-segmentation/atlas/...`
+    和我们自己打的 tar.gz 都能读。
+    """
+    out: dict[tuple[str, str, int], dict] = {}
     for n in src.names():
-        m = _TPS.match(n)
-        if not m:
+        m = _WEEK_RE.search(n)
+        p = _PID_RE.search(n)
+        if not (m and p):
             continue
-        pid, wdir = m.groups()
-        wk = int(re.search(r'week-(\d+)', wdir).group(1))
-        # prefer the plain `week-044` over `week-044-2` when both exist
-        key = (pid, wk)
-        rank = 0 if wdir == f'week-{wk:03d}' else 1
-        if key not in seen or rank < seen[key][2]:
-            seen[key] = (pid, wdir, rank)
+        pid, wk = p.group(1), int(m.group(1))
+        # 时点目录 = 路径截到 `week-NNN` 为止（含）。
+        # 不能用「文件的父目录」：atlas 布局里 seg_mask 和 skull_strip 的父目录不同
+        # （.../atlas/segmentation vs .../atlas/skull_strip），会被拆成两个时点。
+        wdir = n[:m.end()]
+        key = (pid, wdir, wk)
+        slot = out.setdefault(key, {'mods': {}, 'seg': None, 'brain': None})
+        mm = _MOD_RE.search(n)
+        if mm:
+            slot['mods'].setdefault(mm.group(1).lower(), n)
+            continue
+        if _SEG_RE.search(n):
+            slot['seg'] = slot['seg'] or n
+            continue
+        if _BRAIN_RE.search(n):
+            slot['brain'] = slot['brain'] or n
+    return out
+
+
+def list_timepoints(src):
+    """[(patient, week_dir, week_int)] 排序后，同一 (病人, 周) 只留一个。"""
+    seen = {}
+    for pid, wdir, wk in index_timepoints(src):
+        # 同一个周若有 `week-044` 和 `week-044-2`，优先要名字更短的那个
+        rank = len(wdir)
+        if (pid, wk) not in seen or rank < seen[(pid, wk)][2]:
+            seen[(pid, wk)] = (pid, wdir, rank)
     out = [(pid, wdir, wk) for (pid, wk), (_, wdir, _) in seen.items()]
-    return sorted(out)
-
-
-def atlas_paths(pid, wdir, modality):
-    base = f'Imaging/{pid}/{wdir}/DeepBraTumIA-segmentation/atlas'
-    return (f'{base}/skull_strip/{modality}_skull_strip.nii.gz',
-            f'{base}/segmentation/seg_mask.nii.gz')
+    return sorted(out, key=lambda t: (t[0], t[2], t[1]))
 
 
 def inspect(src):
+    idx = index_timepoints(src)
     names = src.names()
     tps = list_timepoints(src)
     patients = sorted({p for p, _, _ in tps})
@@ -205,20 +265,30 @@ def inspect(src):
              f'patients             : {len(patients)}',
              f'timepoints           : {len(tps)}']
     for mod in ATLAS_MODALITIES:
-        have = sum(1 for p, w, _ in tps
-                   if atlas_paths(p, w, mod)[0] in names)
+        have = sum(1 for slot in idx.values() if mod in slot['mods'])
         lines.append(f'  {mod}_skull_strip    : {have}')
-    seg_have = sum(1 for p, w, _ in tps if atlas_paths(p, w, 'ct1')[1] in names)
-    lines.append(f'  seg_mask             : {seg_have}')
-    usable = sum(1 for p, w, _ in tps
-                 if all(atlas_paths(p, w, m)[0] in names for m in ATLAS_MODALITIES)
-                 and atlas_paths(p, w, 'ct1')[1] in names)
+    seg_have = sum(1 for slot in idx.values() if slot['seg'])
+    brain_have = sum(1 for slot in idx.values() if slot['brain'])
+    lines.append(f'  seg_mask             : {seg_have}'
+                 + ('' if seg_have else '   <-- 缺了，跑不了分割监督/评测'))
+    if brain_have:
+        lines.append(f'  brain_mask           : {brain_have}   (加分项，评测可限定在脑内)')
+    usable = sum(1 for slot in idx.values()
+                 if all(m in slot['mods'] for m in ATLAS_MODALITIES) and slot['seg'])
     lines.append(f'usable (4 mod + seg)  : {usable}')
     multi = sum(1 for p in patients
                 if sum(1 for pp, _, _ in tps if pp == p) >= 2)
     lines.append(f'patients with >=2 tp : {multi}')
-    if patients:
-        lines.append(f'example              : {tps[0][0]}/{tps[0][1]}')
+    if tps:
+        lines.append(f'example timepoint    : {tps[0][0]} / {tps[0][1]}')
+        slot = idx[(tps[0][0], tps[0][1], tps[0][2])]
+        for mod, path in sorted(slot['mods'].items()):
+            lines.append(f'  {mod:5s} -> {path}')
+        for k in ('seg', 'brain'):
+            if slot[k]:
+                lines.append(f'  {k:5s} -> {slot[k]}')
+    if names:
+        lines.append('first 3 raw names    :')
         for n in sorted(names)[:3]:
             lines.append(f'  {n}')
     return '\n'.join(lines)
@@ -244,15 +314,12 @@ def _split_patients(patients, mode, seed=0):
 
 
 def convert(src, out_dir, modality='ct1', split='fraction', seed=0,
-            limit=None, keep_dupes=False, clip=False):
+            limit=None, keep_dupes=False, clip=False, no_seg=False):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    names = src.names()
+    idx = index_timepoints(src)
 
     tps = list_timepoints(src)
-    if not keep_dupes:
-        # list_timepoints already deduped by (patient, week)
-        pass
     by_patient: dict[str, list[tuple[str, int]]] = {}
     for pid, wdir, wk in tps:
         by_patient.setdefault(pid, []).append((wdir, wk))
@@ -265,15 +332,23 @@ def convert(src, out_dir, modality='ct1', split='fraction', seed=0,
             visits = by_patient[pid]
             bag = {}
             for wdir, wk in visits:
-                img_n, seg_n = atlas_paths(pid, wdir, modality)
-                if img_n not in names or seg_n not in names:
-                    skipped.append(f'{pid}/{wdir}: missing atlas files')
+                slot = idx.get((pid, wdir, wk))
+                img_n = slot['mods'].get(modality) if slot else None
+                seg_n = slot['seg'] if slot else None
+                if img_n is None:
+                    skipped.append(f'{pid}/{wdir}: 缺 {modality}_skull_strip.nii.gz')
+                    continue
+                if seg_n is None and not no_seg:
+                    skipped.append(f'{pid}/{wdir}: 缺 seg_mask（可用 --no-seg 强制继续）')
                     continue
                 if wk > MAX_WEEK:
                     skipped.append(f'{pid}/{wdir}: week {wk} > {MAX_WEEK}')
                     continue
                 img = resize_image(_nib_load(src, img_n, tmp), clip=clip)
-                seg = resize_seg(_nib_load(src, seg_n, tmp))
+                if seg_n is None:
+                    seg = np.zeros(RESIZE_SHAPE, np.float32)
+                else:
+                    seg = resize_seg(_nib_load(src, seg_n, tmp))
                 bag[len(bag)] = (img, seg, int(wk))
                 if limit is not None and sum(len(v) for v in kept.values()) + len(bag) >= limit:
                     break
@@ -284,7 +359,11 @@ def convert(src, out_dir, modality='ct1', split='fraction', seed=0,
 
     patients = sorted(kept)
     if not patients:
-        raise RuntimeError('no usable timepoints; run with --list to see why')
+        detail = '\n'.join(f'  - {s}' for s in skipped[:10])
+        more = f'\n  ... 还有 {len(skipped) - 10} 条' if len(skipped) > 10 else ''
+        raise RuntimeError(
+            '没有可用的时点。先跑 --list 看源里有什么。\n'
+            f'被跳过的原因（前 10 条）：\n{detail}{more}')
     tr, va, te = _split_patients(patients, split, seed)
     splits = {'trn': [kept[p] for p in tr],
               'val': [kept[p] for p in va],
@@ -317,7 +396,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--src', required=True,
-                    help='extracted LUMIERE tree (contains Imaging/) or Imaging-v202211.zip')
+                    help='目录（含 Imaging/ 或 Patient-*/week-*/）、Imaging-v202211.zip、'
+                         '或我们自己的 lumiere_skullstrip.tar.gz')
     ap.add_argument('--out', default=None, help='output dir for the 3 npy files')
     ap.add_argument('--modality', default='ct1', choices=list(ATLAS_MODALITIES),
                     help='which atlas skull_strip becomes the single image channel '
@@ -330,6 +410,8 @@ def main(argv=None):
     ap.add_argument('--clip', action='store_true',
                     help='clip the resized image to [0,1] (deviation: upstream does not, '
                          'so spline ringing can overshoot slightly)')
+    ap.add_argument('--no-seg', action='store_true',
+                    help='没有 seg_mask 时用全零代替（只能跑纯图像预测，分割损失/评测无效）')
     ap.add_argument('--list', action='store_true', help='inspect only')
     a = ap.parse_args(argv)
 
@@ -339,8 +421,10 @@ def main(argv=None):
         return 0
     if not a.out:
         ap.error('--out is required unless --list is given')
-    print(f'modality={a.modality} split={a.split} seed={a.seed} limit={a.limit} clip={a.clip}')
-    convert(src, a.out, a.modality, a.split, a.seed, a.limit, a.keep_dupes, a.clip)
+    print(f'modality={a.modality} split={a.split} seed={a.seed} limit={a.limit} '
+          f'clip={a.clip} no_seg={a.no_seg}')
+    convert(src, a.out, a.modality, a.split, a.seed, a.limit, a.keep_dupes,
+            a.clip, a.no_seg)
     return 0
 
 

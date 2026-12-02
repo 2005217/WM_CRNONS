@@ -181,7 +181,49 @@ python tools/_selftest_loader_contract.py   # 用上游真实的 LumiereDataset 
 
 ---
 
-## 5. MU 那边的情况（需要你确认）
+## 5. 自己打包的话，正确的 file list
+
+支持三种输入：目录、`Imaging-v202211.zip`、`*.tar.gz`（**不用先解压**）。
+
+如果自己打 tar.gz，只要满足两件事：
+
+1. 路径里**同时出现病人编号和 `week-NNN`**（脚本靠这两个推断病人和时间）；
+2. 每个时点目录下有 `{ct1,t1,t2,flair}_skull_strip.nii.gz` + `seg_mask.nii.gz`。
+
+最小可用打包：
+
+```bash
+cd ~/data && tar czf lumiere_skullstrip.tar.gz \
+  --transform 's|^Imaging/||' \
+  Imaging/*/*/DeepBraTumIA-segmentation/atlas/skull_strip/*_skull_strip.nii.gz \
+  Imaging/*/*/DeepBraTumIA-segmentation/atlas/segmentation/seg_mask.nii.gz
+```
+
+体检（不落地、不解压，直接读 tar）：
+
+```bash
+python tools/lumiere_atlas_to_npy.py --src ~/data/lumiere_skullstrip.tar.gz --list
+```
+
+期望看到：
+
+```
+patients             : 91
+timepoints           : 599
+  ct1_skull_strip    : 599
+  t1_skull_strip     : 599
+  t2_skull_strip     : 599
+  flair_skull_strip  : 599
+  seg_mask           : 599
+usable (4 mod + seg) : 599
+```
+
+`seg_mask : 0` 就是缺分割——这时只能 `--no-seg`（全零 mask）跑**纯图像预测**，
+分割损失和 Dice 评测都失效。
+
+---
+
+## 6. MU 那边的情况（需要你确认）
 
 CRONOS 是**全脑体素空间**，而我们现在 MU 的数据 `data_v4crop` 是**病灶中心 160³ 裁剪框**，
 FOV 和 LUMIERE 的全脑对不上，不能直接喂。
