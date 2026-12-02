@@ -1,0 +1,31 @@
+#!/bin/sh
+# =============================================================================
+# WM_CRONOS pre-commit：上传过滤
+#
+# 拒绝把 数据 / 权重 / 训练输出 / 大文件 提交进仓库。
+# 规则和原因写在 tools/check_upload.py 里，这里只负责在 git 的 hook 环境里
+# 找到 python 并调用它。
+#
+# 启用（每个 clone 需要做一次）：
+#     git config core.hooksPath .githooks
+#
+# 临时跳过（不推荐）：
+#     git commit --no-verify
+# =============================================================================
+set -u
+
+# 逐个试候选解释器，并且**真的执行一次**再采用：
+# Windows 上 C:\...\WindowsApps\python3.exe 只是个"打开应用商店"的占位符，
+# `command -v` 能找到但一跑就失败，所以必须用 -c 验证。
+for PY in python python3 py; do
+    if command -v "$PY" >/dev/null 2>&1 && "$PY" -c "import sys" >/dev/null 2>&1; then
+        exec "$PY" tools/check_upload.py --staged
+    fi
+done
+
+# 找不到 python：给出明确警告但放行，避免把仓库锁死
+cat >&2 <<'EOF'
+[pre-commit] 警告：找不到 python3/python/py，跳过上传过滤。
+             请手动运行：python tools/check_upload.py --all
+EOF
+exit 0

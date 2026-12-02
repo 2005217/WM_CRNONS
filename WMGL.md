@@ -188,10 +188,14 @@ python probes/vram_probe_flex.py                    # cronos_flex / latent_fm
 | `docs/GITHUB.md` | 推送到我们自己 GitHub 的步骤（已完成，留作换机器参考） |
 | `docs/METHODS.md` | **上游四种方法的代码级对比**（CRONOS / CRONOSFlex / LatentFM / LAUGEN）+ 实测显存/参数 |
 | `docs/LUMIERE_COPY.md` | 拷 LUMIERE 原始数据要哪些文件、命令、期望数量 |
+| `docs/UPLOAD.md` | **上传过滤**：`.gitignore` + `tools/check_upload.py` + pre-commit 钩子怎么用 |
 | `data/README.md` | 数据目录约定（数据不入库） |
 | `tools/lumiere_atlas_to_npy.py` | LUMIERE 原始包（Figshare）→ CRONOS 的 3 个 npy，`src/` 零改动 |
 | `tools/_selftest_lumiere_prepare.py` | 转换脚本自测（inspect / convert / clip / limit） |
 | `tools/_selftest_loader_contract.py` | 用**上游真实的** `LumiereDataset` 验证我们产的 npy 能被读 |
+| `tools/check_upload.py` | 提交前检查：数据/权重/大文件不许进仓库 |
+| `.githooks/pre-commit` | 自动跑上面那个检查（`git config core.hooksPath .githooks` 启用） |
+| `.gitattributes` | 行尾统一为 LF，保护"逐字节快照"这个性质 |
 | `probes/vram_probe_cronos.py` | `cronos` 显存实测（GPU） |
 | `probes/vram_probe_flex.py` | `cronos_flex` / `latent_fm` 显存与参数量实测 |
 
