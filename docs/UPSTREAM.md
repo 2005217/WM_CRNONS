@@ -51,40 +51,73 @@ git fetch mirror main:refs/remotes/upstream/main
 git fetch D:\WM_NESDE\refs\up_gpcom main:refs/remotes/upstream/main
 ```
 
-### 传输参数（已写进本仓库 `.git/config`，不需要每次加 `-c`）
+### 传输参数（已写进本仓库 `.git/config`）
 
 | 配置 | 值 | 为什么 |
 |---|---|---|
 | `http.sslBackend` | `openssl` | 这台机器 Windows schannel 后端坏了，报 `SEC_E_NO_CREDENTIALS` |
 | `http.version` | `HTTP/1.1` | 默认 HTTP/2 走镜像会 `curl 92 HTTP/2 stream not closed cleanly` 断流 |
-| `http.proxy` | `http://127.0.0.1:65533` | **本机有一个正在运行的本地代理**；`github.com:443` 直连不通，走它才通 |
 
-**实测（2026-12-02，网络状态随时会变，先自己探一遍）：**
+**`http.proxy` 故意不写进仓库配置**：这台机器到 github.com 的路三天两头变，
+写死任何一条都会在它挂掉时让所有 git 命令直接失败。用 `tools/push.sh` 轮换重试。
+
+### 网络实况（会变，每次先探一遍）
+
+2026-12-02 一天之内就出现了**三种**状态：
+
+| 状态 | 现象 | 能用的路 |
+|---|---|---|
+| A | 本地代理 `127.0.0.1:65533` 活着 | 走代理，一次就成 |
+| B | 代理挂了（`connect_ex=10061` 拒绝连接），直连被 reset | ✅ **直接重试，第 4 次成功** |
+| C | 代理挂了，`github.com:443` TCP 都超时，但 `api.github.com` 一直通 | 等 / 换网络 / 走 SSH |
+
+三条实测结论：
 
 | 目标 | 结果 |
 |---|---|
-| `github.com:443` 直连 | ❌ `Failed to connect ... port 443 after 21088 ms` |
-| `127.0.0.1:65533` | ✅ **LISTENING**，是一个活的本地代理（不是残留配置） |
-| 经 `127.0.0.1:65533` 访问 github.com | ✅ `ls-remote` 秒回，`push` 成功 |
-| `gh-proxy.com` + HTTP/1.1 | ✅ 完整 clone 成功（38 commit） |
+| `api.github.com` | ✅ **一直通**（不受影响） |
+| `github.com:443` | ⚠️ 时通时断：`Connection was reset` / 超时 21s / 偶尔直接成功 |
+| `127.0.0.1:65533` | ⚠️ 时活时死；挂了会报 `Failed to connect ... via 127.0.0.1` |
+| `ssh.github.com:443` | ✅ **通**（`Permission denied (publickey)` = 握手成功，只差没配密钥） |
+| `gh-proxy.com` | ⚠️ 时通时断；只适合读（clone/fetch），**不能 push** |
 | `ghproxy.net` + HTTP/2 | ❌ `fetch-pack` 阶段 `early EOF` |
 
-> ⚠️ 上一版文档说这个代理"已经失效"是**错的**。当时我清空 `http.proxy` 去连镜像站，
-> 镜像站能通，就误判成"代理没用"。真相是：**镜像站是绕路，代理才是直连 GitHub 的正路**。
-> 现在 `http.proxy` 指向它，`git push/pull origin` 不用加任何 `-c` 参数。
-
-如果要临时绕过代理走镜像：
+### 所以：push / fetch 用这个脚本
 
 ```bash
-git -c http.proxy= fetch mirror main:refs/remotes/upstream/main
+sh tools/push.sh              # push main
+sh tools/push.sh --fetch      # 只 fetch
+TRIES=20 SLEEP=15 sh tools/push.sh
 ```
+
+它按 `默认配置 → 强制直连 → 直连+HTTP1.1` 轮换，最多 8 轮，
+并把三种典型失败翻译成一句人话（代理不通 / 被重置 / TLS 后端问题）。
+
+> ⚠️ 这个文档前面的版本说 `127.0.0.1:65533` 是"活代理、唯一正路"，半天后它就挂了。
+> 所以**不要把这个结论当永久事实**：答案取决于你读它的时候网络是什么状态。
 
 ### 探一下当前哪个通
 
 ```powershell
-Test-NetConnection github.com -Port 443 -InformationLevel Quiet          # 直连
-Test-NetConnection gh-proxy.com -Port 443 -InformationLevel Quiet        # 镜像
-Test-NetConnection 127.0.0.1 -Port 65533 -InformationLevel Quiet         # 本地代理
+Test-NetConnection 127.0.0.1 -Port 65533 -InformationLevel Quiet   # 本地代理（PowerShell）
+Test-NetConnection github.com -Port 443 -InformationLevel Quiet    # 直连
+Test-NetConnection ssh.github.com -Port 443 -InformationLevel Quiet # SSH over 443
+```
+
+```bash
+# 只看 git 自己的判断（跨平台）
+git -c http.proxy= ls-remote --heads origin
+```
+
+### 代理死活不稳定时，SSH 是更稳的备选
+
+`ssh.github.com:443` 实测能握手。配一次就能摆脱代理：
+
+```bash
+ssh-keygen -t ed25519 -C "wm_cronos"
+cat ~/.ssh/id_ed25519.pub          # 贴到 https://github.com/settings/keys
+printf 'Host github.com\n  HostName ssh.github.com\n  Port 443\n  User git\n' >> ~/.ssh/config
+git remote set-url origin git@github.com:2005217/WM_CRNONS.git
 ```
 
 ## 本地参考克隆

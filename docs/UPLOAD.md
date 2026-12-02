@@ -149,7 +149,20 @@ git commit -m "chore: drop <path> from index"
 ## 当前状态
 
 ```
-上传过滤通过（全量）：82 个文件，共 10.2 MB，单文件上限 10 MiB
+上传过滤通过（全量）：83 个文件，共 10.3 MB，单文件上限 10 MiB
 ```
 
-82 个文件 = 上游 66 个 + 我们新增的文档/工具/探针。
+82～83 个文件 = 上游 66 个 + 我们新增的文档 / 工具 / 探针。
+
+---
+
+## 提交时网络不稳怎么办
+
+`pre-commit` 钩子只在本地跑，和网络无关。但 `git push` 会因为 github.com
+时通时断而失败。用重试脚本：
+
+```bash
+sh tools/push.sh
+```
+
+详见 [docs/UPSTREAM.md](UPSTREAM.md) 的「网络实况」一节。
