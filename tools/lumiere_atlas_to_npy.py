@@ -295,6 +295,57 @@ def inspect(src):
 
 
 # ------------------------------------------------------------------ conversion
+def check_shapes(src, n=3):
+    """抽样读几个时点，打印形状 / 体素间距 / 取值范围，并检查网格是否一致。
+
+    这是回答"我打包的数据合不合适"最直接的方式：只 --list 看到的是文件名，
+    看不出网格对不对（比如 brain_mask 是不是在同一个空间里）。
+    """
+    import tempfile
+    idx = index_timepoints(src)
+    keys = sorted(idx)[:max(1, n)]
+    if not keys:
+        return '没有任何时点（先 --list 看文件名）'
+    lines: list[str] = []
+    shapes: dict[str, set] = {}
+    zooms: dict[str, set] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        for key in keys:
+            slot = idx[key]
+            pid, wdir, wk = key
+            lines.append(f'[{pid} week-{wk}]  {wdir}')
+            entries = [(m, slot['mods'][m]) for m in sorted(slot['mods'])]
+            for role in ('seg', 'brain'):
+                if slot[role]:
+                    entries.append((role, slot[role]))
+            for role, path in entries:
+                vol = _nib_load(src, path, tmp)
+                import nibabel as nib
+                img = nib.load(str(Path(tmp) / 'member.nii.gz'))
+                zoom = tuple(round(float(z), 4) for z in
+                             (img.header.get_zooms() + (1.0, 1.0, 1.0))[:3])
+                shapes.setdefault(role, set()).add(tuple(vol.shape))
+                zooms.setdefault(role, set()).add(zoom)
+                finite = vol[np.isfinite(vol)]
+                rng = (f'{float(finite.min()):.3g}..{float(finite.max()):.3g}'
+                       if finite.size else 'all-NaN')
+                lines.append(f'    {role:6s} shape={vol.shape} '
+                             f'zoom={zoom} dtype={vol.dtype} range={rng}')
+
+    lines.append('')
+    lines.append('网格一致性：')
+    all_shapes = set().union(*shapes.values()) if shapes else set()
+    for role in sorted(shapes):
+        ok = len(shapes[role]) == 1
+        lines.append(f'  {role:6s} {"OK" if ok else "不一致!"} shapes={sorted(shapes[role])} '
+                     f'zooms={sorted(zooms[role])}')
+    if len(all_shapes) > 1:
+        lines.append(f'  ⚠️ 不同角色形状不同：{sorted(all_shapes)} —— 全部转换前必须先对齐')
+    elif all_shapes:
+        lines.append(f'  所有角色共用 {sorted(all_shapes)[0]} —— 可以按同一个 zoom 一起缩放')
+    return '\n'.join(lines)
+
+
 def _split_patients(patients, mode, seed=0):
     order = list(patients)
     if mode == 'cronos':
@@ -413,9 +464,15 @@ def main(argv=None):
     ap.add_argument('--no-seg', action='store_true',
                     help='没有 seg_mask 时用全零代替（只能跑纯图像预测，分割损失/评测无效）')
     ap.add_argument('--list', action='store_true', help='inspect only')
+    ap.add_argument('--check-shapes', type=int, nargs='?', const=3, default=None,
+                    metavar='N',
+                    help='抽样读 N 个时点（默认 3），打印形状/间距/取值范围并检查网格一致性')
     a = ap.parse_args(argv)
 
     src = open_source(a.src)
+    if a.check_shapes:
+        print(check_shapes(src, a.check_shapes))
+        return 0
     if a.list:
         print(inspect(src))
         return 0
