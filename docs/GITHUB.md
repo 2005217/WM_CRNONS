@@ -38,14 +38,18 @@ git remote -v
 ```powershell
 cd D:\WM_NESDE\WM_CRONOS
 git remote add origin https://github.com/<你的用户名>/WM_CRONOS.git
-
-# 首次推送
-git -c http.sslBackend=openssl -c http.proxy= push -u origin main
+git push -u origin main
 ```
 
-> `-c http.sslBackend=openssl` 是必须的：这台机器 Windows schannel 后端报了
-> `SEC_E_NO_CREDENTIALS`，走 OpenSSL 才能握手成功。`-c http.proxy=` 是清掉注册表里
-> 那个坏代理（`127.0.0.1:65533`）。
+> **传输参数已经写进本仓库的 `.git/config` 了，不用再带 `-c` 标志**：
+> `http.sslBackend=openssl`（Windows schannel 后端在这台机器上坏了）、
+> `http.version=HTTP/1.1`（HTTP/2 会 `curl 92` 断流）、`http.proxy=` 空（覆盖全局那个已失效的
+> `127.0.0.1:65533`）。
+>
+> 如果换到别的机器/别的仓库遇到同样的错，加上这三个：
+> ```powershell
+> git -c http.sslBackend=openssl -c http.version=HTTP/1.1 -c http.proxy= push -u origin main
+> ```
 
 推送成功后会提示：
 
@@ -53,12 +57,7 @@ git -c http.sslBackend=openssl -c http.proxy= push -u origin main
 branch 'main' set up to track 'origin/main'.
 ```
 
-之后普通 `git push` 就行（可以给这个仓库设一次性的配置）：
-
-```powershell
-git config http.sslBackend openssl
-git config http.proxy ""
-```
+之后普通 `git push` 就行。
 
 ---
 
