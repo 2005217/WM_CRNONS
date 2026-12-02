@@ -166,8 +166,8 @@ python probes/vram_probe_cronos.py --device cuda
 |---|---|
 | `NOTICE` | Apache-2.0 归属与改动声明 |
 | `WMGL.md` | 本文件 |
-| `docs/UPSTREAM.md` | 上游 pin、同步命令、镜像 |
-| `docs/GITHUB.md` | 推送到我们自己 GitHub 的步骤 |
+| `docs/UPSTREAM.md` | 上游 pin、同步命令、镜像、本机网络实测 |
+| `docs/GITHUB.md` | 推送到我们自己 GitHub 的步骤（已完成，留作换机器参考） |
 | `data/README.md` | 数据目录约定（数据不入库） |
 | `probes/vram_probe_cronos.py` | 服务器显存实测脚本 |
 
@@ -177,6 +177,14 @@ python probes/vram_probe_cronos.py --device cuda
 git fetch upstream
 git diff upstream/main --stat
 ```
+
+### 远端
+
+| remote | 地址 | 说明 |
+|---|---|---|
+| `origin` | https://github.com/2005217/WM_CRNONS | 我们自己的仓库（名字是 `CRNONS`，历史原因，见 docs/GITHUB.md） |
+| `upstream` | https://github.com/MIC-DKFZ/Longitudinal4DMed | 只读，用来 `git diff` |
+| `mirror` | https://gh-proxy.com/https://github.com/MIC-DKFZ/Longitudinal4DMed | 上游的镜像加速 |
 
 ---
 

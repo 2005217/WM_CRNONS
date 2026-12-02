@@ -41,10 +41,10 @@ mirror    https://gh-proxy.com/https://github.com/MIC-DKFZ/Longitudinal4DMed.git
 ## 拉取上游更新
 
 ```bash
-# 直连 GitHub（时通时断）
+# 直连 GitHub（本机被墙，必须走代理，见下）
 git fetch upstream main
 
-# 走镜像（更稳）
+# 走镜像（不依赖本机代理，但要靠镜像站活着）
 git fetch mirror main:refs/remotes/upstream/main
 
 # 完全不联网：用本地全量克隆
@@ -56,23 +56,36 @@ git fetch D:\WM_NESDE\refs\up_gpcom main:refs/remotes/upstream/main
 | 配置 | 值 | 为什么 |
 |---|---|---|
 | `http.sslBackend` | `openssl` | 这台机器 Windows schannel 后端坏了，报 `SEC_E_NO_CREDENTIALS` |
-| `http.version` | `HTTP/1.1` | 默认 HTTP/2 走 ghproxy 会 `curl 92 HTTP/2 stream not closed cleanly` 断流 |
-| `http.proxy` | 空 | 覆盖**全局 `~/.gitconfig`** 里那个已失效的 `http://127.0.0.1:65533` |
+| `http.version` | `HTTP/1.1` | 默认 HTTP/2 走镜像会 `curl 92 HTTP/2 stream not closed cleanly` 断流 |
+| `http.proxy` | `http://127.0.0.1:65533` | **本机有一个正在运行的本地代理**；`github.com:443` 直连不通，走它才通 |
 
-实测（2026-12-02）：
+**实测（2026-12-02，网络状态随时会变，先自己探一遍）：**
 
-- `ghproxy.net` + HTTP/2 → 两次都在 `fetch-pack` 阶段 `early EOF` 失败
-- `ghproxy.net` + HTTP/1.1 → 卡住（已中止）
-- **`gh-proxy.com` + HTTP/1.1 → 成功**（38 个 commit，完整历史）
+| 目标 | 结果 |
+|---|---|
+| `github.com:443` 直连 | ❌ `Failed to connect ... port 443 after 21088 ms` |
+| `127.0.0.1:65533` | ✅ **LISTENING**，是一个活的本地代理（不是残留配置） |
+| 经 `127.0.0.1:65533` 访问 github.com | ✅ `ls-remote` 秒回，`push` 成功 |
+| `gh-proxy.com` + HTTP/1.1 | ✅ 完整 clone 成功（38 commit） |
+| `ghproxy.net` + HTTP/2 | ❌ `fetch-pack` 阶段 `early EOF` |
 
-如果想在**所有仓库**都摆脱那个坏代理：
+> ⚠️ 上一版文档说这个代理"已经失效"是**错的**。当时我清空 `http.proxy` 去连镜像站，
+> 镜像站能通，就误判成"代理没用"。真相是：**镜像站是绕路，代理才是直连 GitHub 的正路**。
+> 现在 `http.proxy` 指向它，`git push/pull origin` 不用加任何 `-c` 参数。
+
+如果要临时绕过代理走镜像：
 
 ```bash
-git config --global --unset http.proxy
-git config --global --unset https.proxy
+git -c http.proxy= fetch mirror main:refs/remotes/upstream/main
 ```
 
-（那个 `127.0.0.1:65533` 是 Windows「Internet 选项」里的系统代理留下的，代理进程已经不存在了。）
+### 探一下当前哪个通
+
+```powershell
+Test-NetConnection github.com -Port 443 -InformationLevel Quiet          # 直连
+Test-NetConnection gh-proxy.com -Port 443 -InformationLevel Quiet        # 镜像
+Test-NetConnection 127.0.0.1 -Port 65533 -InformationLevel Quiet         # 本地代理
+```
 
 ## 本地参考克隆
 
