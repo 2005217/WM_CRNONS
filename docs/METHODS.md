@@ -12,6 +12,29 @@
 
 `--model_type` 可选：`cronos | cronos_flex | tfm | latent_fm | deform_flow`。
 
+## 0. 时间线：哪些是论文内容，哪些是后来的
+
+用 `git log --diff-filter=A` 查上游真实历史（commit 日期，不是论文日期）：
+
+| 时间 | 事件 |
+|---|---|
+| 2025-08-29 | 仓库初始提交 |
+| 2025-12-08 → 12-11 | CRONOS 主体代码进来（对应 arXiv 2512.16577，2025-12） |
+| 2026-01-20 | 重命名 + 加 Isles / Lumiere dataloader |
+| 2026-08-21 | **LAUGEN** 进来（CVPRW 2025 那篇的代码，晚于论文） |
+| 2026-09-02 | **LatentFM** 进来（移植自 SADM/MedVP，不是他们原创） |
+| **2026-10-02** | **CRONOSFlex** 进来（`a288432 added CRONOSFlex`，8 分钟后 `856a136` 更新 README 把它列进 "Recently added"） |
+
+**结论：CRONOSFlex 是后续工作，不是同期工作。**
+
+- CRONOS 论文（ICLR 2026，arXiv 2512.16577）2025-12 就挂出来了；
+- CRONOSFlex 是 **2026-10-02** 才加进仓库的，比论文晚约 10 个月；
+- 它**没有独立论文**，也没有出现在 CRONOS 的 arXiv 版本里 —— 纯代码层面的工程扩展。
+- 同理，LAUGEN 和 LatentFM 也都是"仓库后来收纳的东西"，不是 CRONOS 的一部分。
+
+所以引用口径要分开：用 CRONOS 引 CRONOS；用 CRONOSFlex 只能引仓库本身（或 CRONOS 那篇的
+code release），**不能声称它是论文方法**。
+
 ---
 
 ## 1. CRONOS（`methods/cronos.py`，230 行）
