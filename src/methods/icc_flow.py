@@ -38,11 +38,20 @@ optional knobs that paper showed to matter:
 
 * ``sigma_max``   -- stochastic interpolant ``sigma^2(t) = sigma_max^2 t(1-t)``
                      (zero at the endpoints, maximal at t=1/2);
-* ``hinge_w``     -- one-sided ``max(0, e(dt) - ||pred - x0||)^2`` penalty that
-                     only fires when the predicted displacement is too small;
+* ``hinge_w``     -- one-sided ``max(0, e(dt) - ||x1_hat - anchor||)^2`` penalty
+                     that only fires when the predicted displacement is too
+                     small.  The anchor is the **last observed scan**, not the
+                     weighted-mean source, so both sides of the inequality are
+                     "change relative to what we last saw";
 * ``seg_w``       -- dice auxiliary on the predicted follow-up; LUMIERE ships
                      necrosis / enhancing / edema labels at every visit, so
                      this is free supervision the original CRONOS never used.
+
+Only the hinge is enabled in the first round of experiments (``hinge_w > 0``,
+``seg_w = 0``): it is the cheapest of the three (one precomputed scalar table,
+no extra network) and it targets exactly the measured symptom -- predictions
+that are directionally right but too small.  ``seg_w`` stays implemented but
+off, so enabling it later is a config change rather than a code change.
 
 References: CRONOS (arXiv:2512.16577), BioFlow (NeurIPS 2026 WS), IMMFM
 (AISTATS 2026), VideoCanvas (arXiv:2510.08555), I2SB identity shortcut
@@ -128,6 +137,19 @@ def build_source(
 
 
 # ----------------------------------------------------------------- seg helper
+def last_observed(history: torch.Tensor, vol_mask: torch.Tensor) -> torch.Tensor:
+    """(B, C, D, H, W) -- the most recent real history scan of each row.
+
+    History is left-packed and padded on the right, so the last real slot is
+    ``sum(mask) - 1``.  This is the LCI anchor: both the evaluation identity
+    floor and the identity-hinge displacement are measured against it.
+    """
+    b, v = history.shape[:2]
+    valid = vol_mask[:, :v]
+    last_idx = (valid.sum(1) - 1).clamp_min(0)
+    return history[torch.arange(b, device=history.device), last_idx]
+
+
 class SegHead(nn.Module):
     """Tiny 3D segmentation head over the predicted follow-up (4 classes)."""
 
@@ -270,12 +292,28 @@ class ICCFlow(nn.Module):
         x1_hat = x0 + v
 
         if self.hinge_w > 0 and 'e_dt' in batch:
-            # one-sided penalty: only fires when the predicted displacement is
-            # SMALLER than the horizon-expected one (counteracts conservatism)
+            # Identity hinge (I2SB longitudinal, Step 4, loss 2):
+            #
+            #     max(0, e(dt) - ||z1_hat - z0||)^2
+            #
+            # One-sided: it only fires when the predicted displacement is
+            # SMALLER than the horizon-expected one, so it pushes the model out
+            # of the conservative "barely move" optimum without ever punishing
+            # a *large* prediction.
+            #
+            # ``z0`` must be the **last observed scan**, not the weighted-mean
+            # source.  The source is already a blurred trajectory average, so
+            # ||pred - source|| systematically under-estimates the clinically
+            # meaningful change, and ``e(dt)`` (estimated from real consecutive
+            # pairs as |I_target - I_neighbour|) would no longer be on the same
+            # scale.  Using the anchor keeps both sides of the inequality in
+            # "change relative to what we last saw".
+            anchor = last_observed(history, vol_mask)
             e_dt = batch['e_dt'].to(dev).view(b, 1, 1, 1, 1)
-            disp = (x1_hat - x0).abs().mean(dim=(1, 2, 3, 4), keepdim=True)
+            disp = (x1_hat - anchor).abs().mean(dim=(1, 2, 3, 4), keepdim=True)
             hinge = (e_dt - disp).clamp_min(0.0).pow(2).mean()
             logs['loss_hinge'] = hinge.detach()
+            logs['disp'] = disp.mean().detach()
             loss = loss_cfm + self.hinge_w * hinge
         else:
             loss = loss_cfm

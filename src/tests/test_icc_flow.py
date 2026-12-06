@@ -90,5 +90,21 @@ r2 = m2.training_step(batch)
 check('hinge+seg 损失有限', torch.isfinite(r2['loss']),
       {k: round(float(v), 5) for k, v in r2['logs'].items()})
 
+# --------------------------------------------------- hinge 口径（关键回归测试）
+# Identity hinge 的位移必须相对「最后一次观测」算，不能相对加权平均源：
+# 零初始化下 x1_hat == 源，若相对源算 disp 会恒为 0，约束永远不激活。
+from methods.icc_flow import last_observed  # noqa: E402
+
+anchor = last_observed(hist, mask)
+m3 = ICCFlow(depth=2, width=128, heads=2, enc_channels=(16, 32, 64, 128),
+             dec_channels=(64, 32, 16, 8), hinge_w=0.1, source_mode='weighted')
+r3 = m3.training_step(batch)
+disp_logged = float(r3['logs']['disp'])
+disp_source = float((r3['x1_hat'] - r3['x0']).abs().mean())          # 相对源
+disp_anchor = float((r3['x1_hat'] - anchor).abs().mean())            # 相对最后观测
+check('hinge disp 相对最后一次观测（非源）',
+      abs(disp_logged - disp_anchor) < 1e-6 and disp_source < disp_anchor,
+      f'logged={disp_logged:.5f} anchor={disp_anchor:.5f} source={disp_source:.5f}')
+
 print('\n' + ('ALL OK' if ok else 'SOME FAILED'))
 sys.exit(0 if ok else 1)
