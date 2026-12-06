@@ -1,0 +1,60 @@
+# ICC-WM on LUMIERE -- glioma MRI, variable-length history, irregular weeks.
+#
+# Usage:
+#   export DATASET_LOCATION=/home/w/llc/WM_CRONOS/data/lumiere_reg
+#   python src/train.py --config configs/lumiere.yaml
+#
+# Every architectural default below is justified in docs/DESIGN.md.
+
+dataset: lumiere
+model_type: icc_flow
+
+# ---------------------------------------------------------------- data
+protocol: all            # all causal (history -> later visit) pairs | last
+max_k: 6                 # at most 6 most recent history scans per sample
+bucket_weeks: 8          # horizon bucket for the e(dt) table used by the hinge
+batch_size: 2
+num_workers: 2
+num_workers_val: 0
+
+# ---------------------------------------------------------------- 1) encoder
+patch: 16                # /16 -> 6x6x4 = 144 tokens per volume
+enc_channels: [32, 64, 128, 256]
+
+# ---------------------------------------------------------------- 3) DiT
+depth: 6                 # DiT-S / VolDiT-XS use 6; D_crit ~ W^0.44 ~ 11.5 @ W=256
+width: 384
+heads: 6                 # head_dim = 64, fixed across all DiT sizes
+mlp_ratio: 4.0
+dropout: 0.0
+drop_path: 0.1
+
+# ---------------------------------------------------------------- 4) decoder
+dec_channels: [128, 64, 32, 16]
+
+# ---------------------------------------------------------------- 5) flow
+dt0_weeks: 4.0           # RoPE time unit: position = week / dt0
+sigma_max: 0.0           # stochastic interpolant; 0 = deterministic path
+sigma_schedule: i2sb     # sigma^2(t) = sigma_max^2 * t * (1 - t)
+source_mode: weighted    # weighted | last | mean | noise
+source_sigma_b: 0.5
+source_noise: 0.0
+source_aug_prob: 0.0
+identity_hinge_w: 0.0
+seg_aux_w: 0.0
+
+# ---------------------------------------------------------------- optimisation
+lr: 1.0e-4
+weight_decay: 0.01
+num_epochs: 100
+warmup_ratio: 0.1
+grad_clip: 1.0
+ema_decay: 0.999
+log_interval: 10
+val_batches: 8
+n_eval_steps: 20         # Euler steps at validation
+n_infer_steps: 50        # Euler steps at test time
+
+# ---------------------------------------------------------------- misc
+seed: 0
+save_dir: checkpoints/lumiere_icc
