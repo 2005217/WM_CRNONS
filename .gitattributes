@@ -1,0 +1,12 @@
+# Normalise line endings: the training server is Linux, so shell scripts in
+# particular must be LF even when this repo is edited on Windows.
+* text=auto eol=lf
+*.sh    text eol=lf
+*.py    text eol=lf
+*.yaml  text eol=lf
+*.md    text eol=lf
+*.npy   binary
+*.npz   binary
+*.pt    binary
+*.pth   binary
+*.zip   binary
