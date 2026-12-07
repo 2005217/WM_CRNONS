@@ -63,7 +63,7 @@ def build_model_empty_keys() -> set:
         'lr', 'weight_decay', 'num_epochs', 'warmup_ratio', 'grad_clip',
         'ema_decay', 'log_interval', 'val_batches', 'seed', 'save_dir',
         'dataset_location', 'amp', 'grad_accum', 'patience', 'min_epochs',
-        'dtime_every', 'dtime_batch', 'eval_every', 'amp_dtype',
+        'dtime_every', 'dtime_batch', 'eval_every', 'amp_dtype', 'save_every',
     }
 
 
@@ -402,6 +402,7 @@ def main(argv=None) -> int:
     min_epochs = int(cfg.get('min_epochs', 20))
     dtime_every = int(cfg.get('dtime_every', 0))
     eval_every = max(1, int(cfg.get('eval_every', 1)))
+    save_every = int(cfg.get('save_every', 10))
 
     for ep in range(start_epoch, epochs):
         model.train()
@@ -487,11 +488,21 @@ def main(argv=None) -> int:
                     print(f'  [early stop] no val improvement for {bad_epochs} epochs '
                           f'(best={best:.4f})')
                     stop = True
+        # Periodic resume checkpoint: a crash or a preemption otherwise loses
+        # the whole run, and `last.pt` used to be written only at the very end.
+        if save_every > 0 and (ep + 1) % save_every == 0 and not stop:
+            save(dict(model=model.state_dict(), ema=ema.state_dict(), cfg=cfg,
+                      step=step, epoch=ep, best=best, n_skipped=n_skipped),
+                 out_dir / 'last.pt', keep_optim=True)
         if stop:
             break
 
+    # last.pt is the *resume* checkpoint, so it must carry optimizer/scheduler/
+    # EMA counter/RNG. Without them --resume silently restarted the LR schedule
+    # and reset the EMA warmup.
     save(dict(model=model.state_dict(), ema=ema.state_dict(), cfg=cfg,
-              step=step, epoch=ep, best=best, n_skipped=n_skipped), out_dir / 'last.pt')
+              step=step, epoch=ep, best=best, n_skipped=n_skipped),
+         out_dir / 'last.pt', keep_optim=True)
     if not math.isfinite(best):
         print('[ERROR] never produced a finite validation score -- no best.pt written. '
               'Check the data / loss before trusting anything from this run.')

@@ -67,6 +67,7 @@ n_eval_steps: 20         # Euler steps at validation
 n_infer_steps: 50        # Euler steps at test time
 patience: 30             # early stop after this many *evals* without improvement
 min_epochs: 20
+save_every: 10           # periodic resume checkpoint (last.pt), 0 = only at the end
 dtime_every: 10          # run the Delta-tau sweep every N epochs (0 = never)
 
 # ---------------------------------------------------------------- misc
