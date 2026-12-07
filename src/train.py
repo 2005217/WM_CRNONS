@@ -1,4 +1,4 @@
-﻿"""Train ICC-WM: in-context conditional flow matching over longitudinal 3D visits.
+"""Train ICC-WM: in-context conditional flow matching over longitudinal 3D visits.
 
 Usage
 -----
@@ -64,6 +64,7 @@ def build_model_empty_keys() -> set:
         'ema_decay', 'log_interval', 'val_batches', 'seed', 'save_dir',
         'dataset_location', 'amp', 'grad_accum', 'patience', 'min_epochs',
         'dtime_every', 'dtime_batch', 'eval_every', 'amp_dtype', 'save_every',
+        'init_from',
     }
 
 
@@ -278,6 +279,17 @@ def main(argv=None) -> int:
     model = build_model(cfg).to(device)
     n_par = model.num_parameters()
     print(f'params = {n_par:,}')
+    # Optional pretrained block init (VolDiT-XS). Happens BEFORE the EMA is
+    # constructed so the shadow copy starts from the pretrained weights too.
+    init_from = str(cfg.get('init_from') or '').strip()
+    init_report = None
+    if init_from:
+        from utils.pretrained import load_voldit_blocks
+        init_report = load_voldit_blocks(model, init_from)
+        print(f'[init] pretrained blocks: {init_report["loaded"]} tensors '
+              f'from {Path(init_from).name}')
+    else:
+        print('[init] training from scratch (init_from is empty)')
     ema = EMA(model, decay=float(cfg.get('ema_decay', 0.999)))
 
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get('lr', 1e-4)),

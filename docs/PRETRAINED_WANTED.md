@@ -57,16 +57,45 @@
 
 ---
 
-## 2. 硬性门槛（任一不满足 → 一票否决）
+## 2. 硬性门槛（按用法分开判）
+
+> **重要更正（2026-12-08）**：H2 / H5 只在用法 **B/C** 下成立。
+> 用法 A 只加载 `blocks.*`，**不加载** `pos_embed` / `x_embedder` / tokenizer，
+> 所以候选自己的 token 数、输入通道数、域**都不影响** A。
+> 之前把"H2/H5 任一不满足即否决"套到 A 上，会把唯一可用的 VolDiT-XS 误杀。
+
+### 用法 A 的准入（只借 transformer blocks）——只有三条
 
 | # | 要求 | 为什么 | 怎么快速判断 |
 |---|---|---|---|
-| **H1** | **主干是 3D Transformer，注意力作用在"全局 token 序列"上** | ICC 的定义是"条件 token 进同一条序列、用全局 self-attention"。UNet 没有序列；局部窗口/slice-wise 塞不进条件 | 看代码里 attention 的输入形状：是不是 `(B, N, d)` 且 N 覆盖整个体积 |
-| **H2** | **每卷 token 数 ≤ 300（最差 ≤ 600）** | 我们的序列 =(V+1)×token/卷。token 多了，多历史就做不了（见下表） | 看 tokenizer 的下采样倍数 |
-| **H3** | **宽度 d ∈ {256, 320, 384, 512}** | 我们要加载线性层权重。d 不匹配就一个参数都搬不过来 | 看 `nn.Linear` 的 out_features |
-| **H4** | **每个 block 是标准 DiT block** | 需要 `qkv/proj` + `mlp` + `adaLN` 的形状与我们一致 | dump state_dict 的 (name, shape) 列表 |
-| **H5** | **输入是单通道灰度 3D 体积（MRI 最佳，CT 可接受）** | 域差太大（如自然视频）会负迁移 | 看第一个 conv/patch-embed 的 in_channels |
-| **H6** | **权重公开可下载，许可允许学术研究** | — | MIT / Apache-2.0 / CC-BY / CC-BY-NC（研究可）都行 |
+| **A1** | **宽度 d 匹配**（{256, 320, 384, 512}） | 线性层形状必须一致，否则一个参数都搬不过来 | `nn.Linear` 的 out_features |
+| **A2** | **block 同构**：`qkv` / `proj` / `mlp.fc1` / `mlp.fc2` / `adaLN_modulation[-1]` 的形状与我们一致，**且 qkv 的 bias 有无要一致** | 形状差一个就整块作废 | dump state_dict 的 (name, shape) |
+| **A3** | **权重公开可下载，许可允许学术研究** | — | Apache-2.0 / MIT / CC-BY / CC-BY-NC（研究可）都行 |
+
+**A 不需要满足的**：token 数、输入通道、训练域、位置编码类型、条件类型。
+
+**A2 的补充说明（激活函数）**：形状一致但 GELU 变体不同（`GELU()` exact vs
+`GELU(approximate='tanh')`）严格说不同构，但**实测影响 3.2e-5 相对量**
+（我们的 `Mlp` 用 tanh 近似，VolDiT 用 exact）。比下面测到的 RoPE 扰动
+（1.83e-1）小 **5709 倍** → **不值得为了它改架构**，记一笔即可。
+
+### 用法 B/C 的额外门槛
+
+| # | 要求 | 为什么 | 量化依据 |
+|---|---|---|---|
+| **B1** | **每卷 token 数 ≤ 300（最差 ≤ 600）** | 序列 =(V+1)×token/卷；token 多了多历史做不了 | 见下表 |
+| **B2** | **tokenizer 能吃 96×96×64（或可重采样）** | 我们的输入形状 | — |
+| **B3** | **输入是单通道灰度 3D 体积（MRI 最佳）** | 域差太大（如自然视频、3 通道形状体素）会负迁移 | — |
+
+### B1 的量化依据（为什么必须 ≤300）
+
+| token/卷 | V=6 时序列长度 | 单层注意力矩阵（bf16, 6 头） | 可行性 |
+|---|---|---|---|
+| **144**（我们） | 1,008 | **12 MB** | ✅ 轻松 |
+| 300 | 2,100 | 53 MB | ✅ 可以 |
+| 600 | 4,200 | 213 MB | ⚠️ 勉强，且 V 要减到 3–4 |
+| **1200**（BrainG3N） | **8,400** | **2.26 GB** | ❌ 只能 V=1–2 |
+| **16,384**（VolDiT） | 114,688 | — | ❌ 完全不可用 |
 
 ### H2 的量化依据（为什么必须 ≤300）
 
@@ -95,18 +124,40 @@
 
 ## 4. 已知候选的判决（**别重复找这几个**）
 
+### 4.1 用法 A 的候选（唯一有希望的一条）
+
 | 模型 | 判决 | 原因 |
 |---|---|---|
-| **VolDiT-XS**（`AICM-HD/voldit`）| ⭐ **唯一可能满足 H3**：d=384、6 层、adaLN-Zero、17.2M | 但训练于**肺 CT**（H5 勉强）；**许可证待确认** |
-| **BrainG3N**（`gevaertlab/braing3n`）| ❌ 结构对但尺寸不对 | d=**1152**（H3 否决）、**1200 token/卷**（H2 否决）、manual gate + CC-BY-NC。它的纵向变体也只有 1 个历史 |
-| **WaveDiT**（`danesed/WaveDiT`）| ❌ H1 否决 | slice-wise + Haar 小波 + 邻域分解注意力，不是全局 token 序列 |
-| **MedForj** | ❌ H1 否决 | MONAI `DiffusionModelUNet`，是 UNet |
-| **Δ-LFM**（本地有代码）| ❌ H1 否决 | UNet(256,512,768)，虽然用 MAISI 潜空间 |
-| **MONAI brain/brats LDM** | ❌ H1 否决 | 都是 UNet；只提供 tokenizer（用法 B） |
-| **I2SB 的 3D DiT** | ❌ 无权重 | 论文写了 12 层/768 宽/3D DiT，但没放权重 |
-| **DiT-3D** | ⚠️ 需确认 | 是 3D 形状生成（点云体素化），可能是 64³ 单通道，d 需查 |
-| **Alcmaeon** | ⚠️ watchlist | 论文称发表时发布 `ece7048/Alcmaeon`，GitHub/HF 目前 404 |
-| **brainmri-vit-vae3d** | ⚠️ 只放 tokenizer | ViT-VAE 500M/250M，8³ patch、16 通道 latent、BrainTumor-256K 训练。**DiT 权重未发布**，且 gated |
+| **⭐ VolDiT-XS**（`AICM-HD/voldit` → `voldit_xs_luna.pth`）| ✅ **唯一通过 A1+A2+A3** | d=**384**、6 层、6 头、mlp_ratio 4、adaLN-Zero、**qkv 融合且 bias=True（与我们完全一致）**；Apache-2.0；HF 不需 gate。**已实测 60 个 block 张量 0 mismatch 加载成功** |
+| **DiT-3D-S/4**（arXiv 2307.01831）| ❌ A3 不满足 | d=384、L=12、标准 DiT block 结构对得上，但**权重只在 Google Drive**（本环境 DNS 污染），且是 3 通道形状体素 |
+| **CardioDiT**（arXiv 2603.25194）| ❌ A1 + A3 | 4D 心脏 MRI，d=**768**，权重 "Coming soon" |
+| **CONFLUX**（arXiv 2607.02998）| ❌ A1 | 胸 CT，d=**768**，L=12 |
+| **PRDiT-B/12/4**（arXiv 2606.20112）| ❌ A1 + A3 | 3D CT，d=**768**，L=12，Drive 托管 |
+| **TF-PRDiT**（arXiv 2606.20763）| ❌ A1 | 用 PRDiT-B 先验，d=768 |
+| **MedSyn2**（arXiv 2606.00967）| ❌ A2 + A3 | 改造 DiT（cross-attn + gated attention + depth-sep conv），未放权重 |
+| **Alcmaeon**（arXiv 2608.08319）| ❌ A3 | 3D-Swin-DiT（窗口注意力，A2 也不满足），GitHub/HF 仍 404 |
+| PixArt-S / DiT-S | ❌ A3 | d=384 只存在于代码缩放表，**无 S 权重** |
+| Latte / CogVideoX / Wan / Hunyuan3D | ❌ A1 | 视频/3D 形状 DiT，公开权重宽度 **≥1024** |
+| **BrainG3N**（`gevaertlab/braing3n`）| ❌ A1 | d=**1152**（宽度不匹配）；且 1200 token/卷、manual gate、CC-BY-NC |
+| **WaveDiT**（`danesed/WaveDiT`）| ❌ A2 | slice-wise + Haar 小波 + 邻域分解注意力，不是全局 token 序列 |
+| **MedForj / Δ-LFM / MONAI 全系 / MedLoRD / FieldRF / 3D MedDiffusion** | ❌ A2 | 都是 UNet / BiFlowNet，没有 DiT block |
+| **I2SB 的 3D DiT** | ❌ A3 | 论文写了 12 层/768 宽，但**没放权重** |
+| 视频 DiT 改 3D | ❌ A1 | **已核实**：CogVideoX/Wan/Latte/Open-Sora 的公开权重没有 384/512 宽度的；Latte 还是时空分解（A2 也不满足） |
+
+**结论：384 宽的医学 3D 全局 DiT，公开权重里只有 VolDiT 一家。**
+
+### 4.2 用法 B 的候选（只借 tokenizer）
+
+| 模型 | 判决 | 原因 |
+|---|---|---|
+| **MAISI VAE**（`nvidia/NV-Generate-CT/models/autoencoder_v1.pt`）| ✅ **本地已有**（`_weights/autoencoder_epoch273.pt`，sha256 `1f8a7a05…` 逐位相同）| I2SB / Δ-LFM / MedForj **三篇都用它**；÷4，4 通道，96×96×64 → latent (4,24,24,16) |
+| MONAI brain/brats VAE | ⚠️ 可取 | 脑 MRI/脑肿瘤域，但 brats 的 NVIDIA 直链可下、brain 那个在 Google Drive 下不到 |
+
+### 4.3 明确排除（说明理由，避免重复调研）
+
+- **视频 DiT**：所有公开权重大于 1024 宽；且时空分解注意力不是全局 3D token 序列。
+- **3D 形状 DiT**：DiT-3D 是 d=384 但权重在 Drive；Hunyuan3D/Michelangelo 宽度 ≥768。
+- **医学 3D rectified flow / DiT**：CardioDiT/CONFLUX/PRDiT 全是 768 宽；MedLoRD/FieldRF/3D MedDiffusion 是 UNet。
 
 ---
 
@@ -197,7 +248,80 @@ print(f'  block 数量 ≈ {len(blocks)}')
 | **B2** | 只借 **MAISI VAE**（我们本地已有，逐位等于 `nvidia/NV-Generate-CT/models/autoencoder_v1.pt`）换潜空间 | I2SB / Δ-LFM / MedForj 三篇都用它 |
 | **B3** | 改定位为 **token-level conditioning**（不叫 ICC） | 工程优势（变长、零参数、无补帧）本身成立 |
 
-**所以"找不到完美权重"不会导致项目做不下去，只是少了一个卖点。**
+---
+
+## 9. VolDiT-XS 的实测结论（2026-12-08）
+
+### 9.1 加载：完全通过
+
+```
+checkpoint : _ckpt/voldit_xs_luna.pth (315,278,838 B, sha256 eacfef9c…)
+ckpt 总参数: 22,843,072（含 pos_embed；去掉 pos_embed 才是 17.2M）
+blocks      : 6 × 2,659,968 = 15,959,808
+加载结果    : 60 个 block 张量全部对上，0 shape mismatch，0 unexpected
+missing     : 40（stem / head / t_embed / adaLN_out —— 预期，A 不加载）
+forward     : (1,1,96,96,64) 跑通，finite
+映射        : 只需一处改名 `adaLN_modulation.1 → adaLN.1`，其余同名直搬
+```
+
+**关键正面发现**：发布版 ckpt 的 attention 是 **融合 `qkv` 且 `bias=True`**
+（`attn.qkv.weight (1152, 384)`），与我们 `RoPEAttention` 的实现**完全一致** ——
+不需要拆分/重打包。仓库里 `src/models/attention.py` 的 `to_q/to_k/to_v`
+是另一套实现，**不是发布权重用的那套**。
+
+### 9.2 RoPE 约定冲突：实测 18.3%
+
+VolDiT 用**加法式 3D sincos**（加到 token 上），q/k 不旋转；我们用 **4D RoPE**（旋转 q/k）。
+在 block 栈输出 `z`（不是模型输出 —— 我们的 `ConvHead` 末层零初始化，`v≡0` 量不出差异）上测：
+
+| 变体 | rel‖Δz‖ | cos(z) | 注意力 mean\|ΔA\| | 注意力 cos |
+|---|---|---|---|---|
+| `none`（基准，无旋转）| — | 1.0000 | — | 1.0000 |
+| `time_only`（只转时间轴，16/64 维）| **11.1%** | 0.9938 | 0.23× 均值 | 0.9421 |
+| `space_only`（只转空间轴，48/64 维）| **16.5%** | 0.9864 | 0.44× 均值 | 0.8326 |
+| **`full_4d`（现状）** | **18.3%** | **0.9834** | **0.51× 均值** | **0.7773** |
+
+**判读：**
+
+- **18.3% 的 z 相对扰动、cos 0.983** → 预训练权重仍**基本有意义**（随机初始化是 100% 不同）。
+  这不是"破坏"，是"初始化有代价"。
+- **其中 11.1% 来自时间轴 —— 那是 VolDiT 从未见过的轴，无论如何都要从零学**，
+  不算真正的"损失"。
+- **可归因于空间轴失配的只有 18.3−11.1 ≈ 7.2 个百分点** → **不值得为此改架构**。
+- 但**注意力矩阵 cos 只有 0.777**（mean|ΔA| 是平均元素的 0.51 倍）→ 注意力模式确实被重整了。
+  这是"可以用，但别指望它保持原样"。
+
+**结论：直接用完整 4D RoPE，不做方案 B。**
+
+### 9.3 两个技术细节（避免踩坑）
+
+1. **不能用"把 theta 调大"来模拟不旋转**：RoPE 的最低频率恒为 1
+   （`freq_0 = 1/theta^0 = 1`，与 theta 无关），theta 只抑制高频项。
+   要测"无旋转"必须**把位置置零**。
+2. **不能量模型输出**：`ConvHead` 末层零初始化让初速度 `v≡0`，
+   任何位置编码变体都量出 0。必须量 `blocks[-1]` 的输出。
+
+### 9.4 GELU 变体：实测 3.2e-5，可忽略
+
+我们的 `Mlp` 用 `GELU(approximate='tanh')`，VolDiT 用 `GELU()`（exact）。
+
+```
+max|diff| = 4.7e-04    mean|diff| = 8.0e-05
+相对量    = 3.2e-05    ← 比 RoPE 的 1.83e-01 小 5709 倍
+```
+
+**不值得为它改架构。**
+
+### 9.5 剩余未知（下一步）
+
+形状、加载、forward、RoPE 扰动都已实测。**唯一还没验的是"预训练到底帮不帮忙"** ——
+这只能靠训练 A/B：
+
+```
+A: 随机初始化，L6/d384，1008 token，b=0
+B: VolDiT-XS blocks 初始化，其余相同
+判据：change_corr_roi
+```
 
 ---
 
