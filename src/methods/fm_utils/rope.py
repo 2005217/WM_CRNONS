@@ -47,12 +47,6 @@ import torch
 from torch import nn
 
 
-def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-    """(..., 2k) -> (..., 2k) with the two halves swapped and one negated."""
-    x1, x2 = x.chunk(2, dim=-1)
-    return torch.cat([-x2, x1], dim=-1)
-
-
 def rope_frequencies(dim: int, theta: float = 10000.0, dtype=torch.float32) -> torch.Tensor:
     """Standard inverse frequencies for a chunk of ``dim`` (even) channels."""
     if dim % 2:

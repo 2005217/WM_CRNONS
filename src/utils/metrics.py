@@ -29,13 +29,6 @@ from typing import Sequence
 import torch
 
 
-def _as_flat(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-    x = x.reshape(x.shape[0], -1)
-    if mask is None:
-        return x
-    return x[mask.reshape(mask.shape[0], -1).bool()]
-
-
 def mse(pred: torch.Tensor, gt: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
     """Per-case MSE.  Cases with an empty mask return NaN, not 0.
 

@@ -27,7 +27,6 @@ kept for apples-to-apples comparison with CRONOS.
 from __future__ import annotations
 
 import pickle
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -131,18 +130,6 @@ def lookup_e(e_table: dict[int, float], dt_weeks: float, bucket_weeks: float = 8
 
 
 # --------------------------------------------------------------------- dataset
-@dataclass
-class PairSample:
-    history: torch.Tensor      # (V,1,D,H,W)
-    times: torch.Tensor        # (V+1,) weeks, history then query
-    target: torch.Tensor       # (1,D,H,W)
-    seg: torch.Tensor          # (1,D,H,W)
-    e_dt: float
-    patient: int = -1
-    target_week: int = 0
-    last_week: int = 0
-
-
 class LongitudinalPairs(Dataset):
     def __init__(
         self,
