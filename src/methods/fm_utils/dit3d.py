@@ -140,15 +140,34 @@ class ConvHead(nn.Module):
 
 # ------------------------------------------------------------------ attention
 class RoPEAttention(nn.Module):
-    def __init__(self, dim: int, heads: int, dropout: float = 0.0):
+    """Multi-head self-attention on rotated q/k.
+
+    Uses ``F.scaled_dot_product_attention`` by default: on CUDA with bf16 it
+    dispatches to the flash kernel, which never materialises the ``N x N``
+    score matrix (memory O(N) instead of O(N^2), and 2-4x faster because the
+    four HBM round-trips over that matrix disappear).  That is what makes
+    ``patch=8`` (N=8064) feasible at all: hand-written, six layers hold
+    6 x 3.1 GB of scores simultaneously.
+
+    ``attn_impl='manual'`` keeps the explicit formulation for numerical
+    cross-checks only; it is never the right choice for training.
+    """
+
+    IMPLS = ('sdpa', 'manual')
+
+    def __init__(self, dim: int, heads: int, dropout: float = 0.0,
+                 attn_impl: str = 'sdpa'):
         super().__init__()
         if dim % heads:
             raise ValueError(f'dim {dim} not divisible by heads {heads}')
+        if attn_impl not in self.IMPLS:
+            raise ValueError(f'attn_impl must be one of {self.IMPLS}, got {attn_impl!r}')
         self.heads = heads
         self.dh = dim // heads
         self.qkv = nn.Linear(dim, 3 * dim, bias=True)
         self.proj = nn.Linear(dim, dim, bias=True)
         self.dropout = dropout
+        self.attn_impl = attn_impl
 
     def forward(self, x: torch.Tensor, pos: torch.Tensor,
                 key_mask: torch.Tensor | None = None) -> torch.Tensor:
@@ -156,14 +175,27 @@ class RoPEAttention(nn.Module):
         qkv = self.qkv(x).reshape(b, n, 3, self.heads, self.dh).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
         q, k = apply_rope_4d(q, k, pos)
-        attn = (q @ k.transpose(-1, -2)) / math.sqrt(self.dh)
-        if key_mask is not None:
-            # key_mask: (B, N) bool, True = valid
-            attn = attn.masked_fill(~key_mask[:, None, None, :], torch.finfo(attn.dtype).min)
-        attn = attn.softmax(dim=-1)
-        if self.dropout:
-            attn = F.dropout(attn, p=self.dropout, training=self.training)
-        out = (attn @ v).transpose(1, 2).reshape(b, n, c)
+
+        # (B,N) bool -> (B,1,1,N); SDPA/`masked_fill` both read True as "keep".
+        # Passing it broadcast instead of expanded is what lets flash skip the
+        # N x N mask allocation entirely.
+        mask = None if key_mask is None else key_mask[:, None, None, :]
+
+        if self.attn_impl == 'sdpa':
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask,
+                dropout_p=self.dropout if self.training else 0.0,
+            )
+        else:
+            attn = (q @ k.transpose(-1, -2)) / math.sqrt(self.dh)
+            if mask is not None:
+                attn = attn.masked_fill(~mask, torch.finfo(attn.dtype).min)
+            attn = attn.softmax(dim=-1)
+            if self.dropout:
+                attn = F.dropout(attn, p=self.dropout, training=self.training)
+            out = attn @ v
+
+        out = out.transpose(1, 2).reshape(b, n, c)
         return self.proj(out)
 
 
@@ -183,10 +215,11 @@ class DiTBlock(nn.Module):
     """adaLN-Zero block: tau -> (shift, scale, gate) for attn and MLP."""
 
     def __init__(self, dim: int, heads: int, mlp_ratio: float = 4.0,
-                 dropout: float = 0.0, drop_path: float = 0.0):
+                 dropout: float = 0.0, drop_path: float = 0.0,
+                 attn_impl: str = 'sdpa'):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
-        self.attn = RoPEAttention(dim, heads, dropout=dropout)
+        self.attn = RoPEAttention(dim, heads, dropout=dropout, attn_impl=attn_impl)
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
         self.mlp = Mlp(dim, int(dim * mlp_ratio), dropout=dropout)
         self.adaLN = nn.Sequential(nn.SiLU(), nn.Linear(dim, 6 * dim))
@@ -237,6 +270,7 @@ class ICC3DDiT(nn.Module):
         drop_path: float = 0.0,
         dt0: float = 4.0,
         theta: float = 10000.0,
+        attn_impl: str = 'sdpa',
     ):
         super().__init__()
         self.in_shape = tuple(int(s) for s in in_shape)
@@ -261,7 +295,8 @@ class ICC3DDiT(nn.Module):
             nn.Linear(width, 4 * width), nn.SiLU(), nn.Linear(4 * width, width)
         )
         self.blocks = nn.ModuleList(
-            DiTBlock(width, heads, mlp_ratio, dropout, drop_path) for _ in range(depth)
+            DiTBlock(width, heads, mlp_ratio, dropout, drop_path, attn_impl)
+            for _ in range(depth)
         )
         self.norm_out = nn.LayerNorm(width, elementwise_affine=False, eps=1e-6)
         self.adaLN_out = nn.Sequential(nn.SiLU(), nn.Linear(width, 2 * width))
