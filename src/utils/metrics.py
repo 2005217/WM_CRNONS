@@ -107,8 +107,16 @@ def win_rate(
     Strict ``<`` on purpose: the identity predictor then scores exactly 0,
     which is the interpretable "never improves on itself" value.  Ties count as
     losses.  See ``docs/DESIGN.md`` for why this differs from a coin-flip 0.5.
+
+    Cases whose metric is NaN (empty ROI) are **excluded** rather than counted
+    as losses -- otherwise an all-empty-ROI batch reported win_rate 0 and
+    dragged the average down.
     """
-    return (mse(pred, gt, mask) < mse(anchor, gt, mask)).float().mean()
+    mp, ma = mse(pred, gt, mask), mse(anchor, gt, mask)
+    ok = torch.isfinite(mp) & torch.isfinite(ma)
+    if not ok.any():
+        return mp.new_tensor(float('nan'))
+    return (mp[ok] < ma[ok]).float().mean()
 
 
 def summarise(
@@ -125,7 +133,6 @@ def summarise(
         'change_corr': nanmean(change_correlation(pred, gt, anchor, mask)),
         'win_rate': float(win_rate(pred, gt, anchor, mask).item()),
     }
-
 
 @torch.no_grad()
 def delta_t_response(

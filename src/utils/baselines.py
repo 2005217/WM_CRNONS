@@ -89,8 +89,11 @@ def baseline_linear(history: torch.Tensor, times: torch.Tensor,
     t_target = times[:, -1]
 
     dt = (t_last - t_prev)
-    coef = torch.where(dt.abs() > eps, (t_target - t_last) / dt.clamp_min(eps),
-                       torch.zeros_like(dt))
+    # Keep the sign: ``dt.clamp_min(eps)`` would turn a negative interval into
+    # eps and blow the extrapolation factor up.  Guard on |dt| instead.
+    usable = dt.abs() > eps
+    safe_dt = torch.where(usable, dt, torch.full_like(dt, eps))
+    coef = torch.where(usable, (t_target - t_last) / safe_dt, torch.zeros_like(dt))
     has_two = (prev != last).to(history.dtype)
     coef = (coef * has_two).view(b, 1, 1, 1, 1)
     out = i_last + (i_last - i_prev) * coef
