@@ -125,49 +125,95 @@ def summarise(
     anchor: torch.Tensor,
     mask: torch.Tensor | None = None,
 ) -> dict:
+    """Per-batch summary.
+
+    Every mean is accompanied by ``{metric}_n`` -- the number of cases that
+    actually contributed.  Aggregating batches with ``sum(value*n)/sum(n)`` is
+    then exactly the per-case mean even when a batch mixes NaN cases (empty ROI,
+    degenerate correlation) with valid ones; weighting by the batch size alone
+    would over-weight the batch that lost cases.
+    """
+    nrm_p = nrmse(pred, gt, mask)
+    nrm_a = nrmse(anchor, gt, mask)
+    mse_p = mse(pred, gt, mask)
+    mse_a = mse(anchor, gt, mask)
+    cc = change_correlation(pred, gt, anchor, mask)
+    wr = win_rate(pred, gt, anchor, mask)
     return {
-        'nrmse': nanmean(nrmse(pred, gt, mask)),
-        'nrmse_anchor': nanmean(nrmse(anchor, gt, mask)),
-        'mse': nanmean(mse(pred, gt, mask)),
-        'mse_anchor': nanmean(mse(anchor, gt, mask)),
-        'change_corr': nanmean(change_correlation(pred, gt, anchor, mask)),
-        'win_rate': float(win_rate(pred, gt, anchor, mask).item()),
+        'nrmse': nanmean(nrm_p),
+        'nrmse_anchor': nanmean(nrm_a),
+        'mse': nanmean(mse_p),
+        'mse_anchor': nanmean(mse_a),
+        'change_corr': nanmean(cc),
+        'win_rate': float(wr.item()),
+        # valid-case counts, used as aggregation weights
+        'nrmse_n': int(torch.isfinite(nrm_p).sum().item()),
+        'mse_n': int(torch.isfinite(mse_p).sum().item()),
+        'change_corr_n': int(torch.isfinite(cc).sum().item()),
+        # win_rate is a fraction, not a mean: its weight is the case count
+        'win_rate_n': int(torch.isfinite(mse_p).sum().item()),
+        'n_cases': int(pred.shape[0]),
     }
 
 @torch.no_grad()
 def delta_t_response(
-    predict_at,
+    predict_fn,
     batch: dict,
-    horizons: Sequence[float] = (4.0, 8.0, 16.0, 32.0),
+    horizons: Sequence[float] = (4.0, 13.0, 26.0, 52.0, 104.0),
+    source_fn=None,
 ) -> dict:
-    """Move only the query time; measure how far the prediction moves.
+    """Fixed history, swept query time.
 
-    The reference is the **last observed scan** (i.e. the LCI anchor), so the
-    reported number is literally "how much the model thinks this patient
-    changes over the next ``h`` weeks".  A model that learned progression must
-    produce a monotonically growing curve; the identity predictor is flat at 0.
+    Two curves are reported because they answer different questions:
 
-    ``predict_at(batch, week)`` must return a prediction for an arbitrary query
-    week (see ``ICCFlow.predict_at``).
+    ``displacement_from_anchor`` -- ``|pred - last_observed|``.  What a clinician
+    would ask ("how much did this patient change").  It also contains the
+    **source drift**: the BioFlow-style weighted source depends on the query
+    time, so even a zero-velocity model produces a non-flat curve here.
+
+    ``displacement_from_source`` -- ``|pred - source(h)|``.  Isolates the motion
+    the network itself adds; a ``v = 0`` model gives exactly 0 at every horizon.
+    ``monotone`` is computed on this curve, so "learned to extrapolate" is not
+    confused with "the source moved".
+
+    ``predict_fn(batch)`` must return a prediction for the query week stored in
+    ``batch['times'][:, -1]``.  ``source_fn(batch)`` is optional; when omitted
+    only the anchor curve is produced.
     """
     hist = batch['history']
+    dev = hist.device
     v = hist.shape[1]
-    valid = batch['vol_mask'][:, :v]
-    last_idx = (valid.sum(1) - 1).clamp_min(0)
-    anchor = hist[torch.arange(hist.shape[0], device=hist.device), last_idx]
-    last_week = batch['last_week'].to(hist.dtype)
+    ar = torch.arange(hist.shape[0], device=dev)
+    idx = last_valid_index_metric(batch['vol_mask'][:, :v])
+    anchor = hist[ar, idx]
+    last_week = batch['times'][ar, idx]
 
-    disp = []
-    for dh in horizons:
+    from_anchor, from_source, drift = [], [], []
+    for h in horizons:
         b2 = dict(batch)
         b2['times'] = batch['times'].clone()
-        b2['times'][:, -1] = last_week + float(dh)
-        out = predict_at(b2)
-        disp.append((out - anchor).abs().mean().item())
+        b2['times'][:, -1] = last_week + float(h)
+        pred = predict_fn(b2)
+        from_anchor.append(float((pred - anchor).abs().mean().item()))
+        if source_fn is not None:
+            src = source_fn(b2)
+            from_source.append(float((pred - src).abs().mean().item()))
+            drift.append(float((src - anchor).abs().mean().item()))
 
-    # Strict increase with tolerance: a flat curve (identity predictor) must NOT
-    # score 1.0.  The old ``b >= a`` counted ties as monotone, so a model that
-    # never moves got a perfect monotonicity score.
-    tol = 1e-8
-    inc = sum(1 for a, b in zip(disp, disp[1:]) if b > a + tol) / max(1, len(disp) - 1)
-    return {'monotone': inc, 'displacement': disp, 'horizons': list(horizons)}
+    out = {'horizons': list(horizons),
+           'displacement_from_anchor': from_anchor}
+    if source_fn is not None:
+        tol = 1e-8
+        mono = sum(1 for a, b in zip(from_source, from_source[1:]) if b > a + tol) \
+            / max(1, len(from_source) - 1)
+        out.update(displacement_from_source=from_source, source_drift=drift,
+                   monotone=mono)
+    return out
+
+
+def last_valid_index_metric(vol_mask: torch.Tensor) -> torch.Tensor:
+    """Local copy so metrics has no import cycle with baselines/icc_flow."""
+    valid = vol_mask.bool()
+    b, v = valid.shape
+    idx = torch.arange(v, device=valid.device).expand(b, v)
+    return torch.where(valid, idx, torch.full_like(idx, -1)).max(dim=1).values.clamp_min(0)

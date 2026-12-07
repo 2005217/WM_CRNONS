@@ -14,7 +14,7 @@ proves nothing, so the evaluation always reports:
 ``mean``
     Average of all history visits.  On LUMIERE this one is surprisingly strong
     on change-correlation (measured 0.37 in our own audit), which is why it is
-    reported next to the model: a Δ-Pearson of 0.39 like BioFlow's would be
+    reported next to the model: a 螖-Pearson of 0.39 like BioFlow's would be
     unremarkable without it.
 ``linear``
     Extrapolate the last inter-visit delta forward in time.  A deliberately
@@ -35,13 +35,25 @@ def _valid(vol_mask: torch.Tensor) -> torch.Tensor:
 
 
 def last_valid_index(vol_mask: torch.Tensor, n_hist: int | None = None) -> torch.Tensor:
-    """Index (into the V axis) of the last real history slot, padding-agnostic."""
+    """Index (into the V axis) of the last real history slot, padding-agnostic.
+
+    Returns ``-1`` for a row that has **no** valid slot.  Silently clamping to 0
+    (the previous behaviour) would make ``baseline_lci`` / the evaluation anchor
+    return a zero-filled padding volume and then report it as a real baseline.
+    """
     valid = _valid(vol_mask)
     if n_hist is not None:
         valid = valid[:, :n_hist]
     b, v = valid.shape
     idx = torch.arange(v, device=valid.device).expand(b, v)
-    return torch.where(valid, idx, torch.full_like(idx, -1)).max(dim=1).values.clamp_min(0)
+    return torch.where(valid, idx, torch.full_like(idx, -1)).max(dim=1).values
+
+
+def _require_valid(last: torch.Tensor, vol_mask: torch.Tensor) -> None:
+    if bool((last < 0).any()):
+        bad = (last < 0).nonzero().flatten().tolist()
+        raise ValueError(f'rows {bad} have no valid history slot; '
+                         'vol_mask is all-False for them')
 
 
 def _prev_valid_index(vol_mask: torch.Tensor, last: torch.Tensor) -> torch.Tensor:
@@ -58,14 +70,18 @@ def baseline_lci(history: torch.Tensor, vol_mask: torch.Tensor) -> torch.Tensor:
     """Copy the last observed scan (the identity floor)."""
     v = history.shape[1]
     last = last_valid_index(vol_mask, v)
+    _require_valid(last, vol_mask)
     return history[torch.arange(history.shape[0], device=history.device), last]
 
 
 def baseline_mean(history: torch.Tensor, vol_mask: torch.Tensor) -> torch.Tensor:
     """Average of all observed history scans."""
     v = history.shape[1]
-    w = _valid(vol_mask)[:, :v].to(history.dtype)
-    w = w[:, :, None, None, None, None]
+    valid = _valid(vol_mask)[:, :v]
+    if bool((valid.sum(1) == 0).any()):
+        bad = (valid.sum(1) == 0).nonzero().flatten().tolist()
+        raise ValueError(f'rows {bad} have no valid history slot')
+    w = valid.to(history.dtype)[:, :, None, None, None, None]
     return (history * w).sum(1) / w.sum(1).clamp_min(1.0)
 
 
@@ -112,3 +128,4 @@ def build_baseline(name: str, history: torch.Tensor, times: torch.Tensor,
     if name not in BASELINES:
         raise ValueError(f'unknown baseline {name!r}; choose from {sorted(BASELINES)}')
     return BASELINES[name](history, times, vol_mask)
+

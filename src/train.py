@@ -1,4 +1,4 @@
-"""Train ICC-WM: in-context conditional flow matching over longitudinal 3D visits.
+﻿"""Train ICC-WM: in-context conditional flow matching over longitudinal 3D visits.
 
 Usage
 -----
@@ -83,6 +83,22 @@ def _amp_dtype(cfg: dict, device: torch.device):
         print('[WARN] bf16 not supported on this GPU, falling back to fp16')
         return torch.float16
     return torch.bfloat16
+
+
+def _np_rng_state_python() -> tuple:
+    """numpy RNG state as **plain Python** so checkpoints stay weights_only-safe.
+
+    ``np.random.get_state()`` returns a tuple whose second element is an
+    ``ndarray``; pickling that makes ``torch.load(..., weights_only=True)``
+    refuse the file (``numpy._core.multiarray._reconstruct`` is not an allowed
+    global).  Storing a list instead keeps the checkpoint a plain data structure.
+    """
+    st = np.random.get_state()
+    return (str(st[0]), [int(x) for x in st[1]], int(st[2]), int(st[3]), float(st[4]))
+
+
+def _set_np_rng_state_python(st: tuple) -> None:
+    np.random.set_state((st[0], np.array(st[1], dtype=np.uint32), st[2], st[3], st[4]))
 
 
 def build_model(cfg: dict) -> ICCFlow:
@@ -225,7 +241,7 @@ def main(argv=None) -> int:
 
     # ---------------------------------------------------------------- data
     if args.smoke:
-        pats = synthetic_patients()
+        pats = synthetic_patients(shape=tuple(cfg.get('in_shape', (96, 96, 64))))
         trn, val = pats[:6], pats[6:]
         protocol = 'all'
     else:
@@ -267,7 +283,13 @@ def main(argv=None) -> int:
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get('lr', 1e-4)),
                             weight_decay=float(cfg.get('weight_decay', 0.01)))
     epochs = int(cfg.get('num_epochs', 150))
-    steps_per_epoch = max(1, len(dl_trn) // grad_accum)
+    if grad_accum > 1 and len(dl_trn) < grad_accum:
+        raise SystemExit(
+            f'only {len(dl_trn)} training batches per epoch but grad_accum={grad_accum}: '
+            'not even one optimizer step would be taken, yet the run would still '
+            'write a "trained" checkpoint. Lower grad_accum or raise batch_size.'
+        )
+    steps_per_epoch = max(1, math.ceil(len(dl_trn) / grad_accum))
     total = steps_per_epoch * epochs
     # ``is not None`` rather than truthiness: ``--max-steps 0`` used to be falsy
     # and silently ran the full schedule.
@@ -276,6 +298,7 @@ def main(argv=None) -> int:
             raise SystemExit(f'--max-steps must be >= 1, got {args.max_steps}')
         total = min(total, args.max_steps)
     warmup = int(float(cfg.get('warmup_ratio', 0.05)) * total)
+    print(f'steps/epoch = {steps_per_epoch}  total = {total}  warmup = {warmup}')
 
     def lr_at(step: int) -> float:
         if step < warmup:
@@ -284,30 +307,48 @@ def main(argv=None) -> int:
         return 0.5 * (1 + math.cos(math.pi * min(1.0, p)))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
-    scaler = torch.cuda.amp.GradScaler(enabled=(amp_dtype is torch.float16))
+    scaler = torch.amp.GradScaler('cuda', enabled=(amp_dtype is torch.float16))
 
     # ------------------------------------------------------------- resume
     start_epoch = 0
     step = 0
     best = -1e9
+    ep = -1
     if args.resume:
-        ck = torch.load(args.resume, map_location='cpu', weights_only=False)
+        ck = torch.load(args.resume, map_location='cpu', weights_only=True)
         model.load_state_dict(ck['model'])
         if 'ema' in ck:
             ema.shadow.load_state_dict(ck['ema'])
             ema.n_updates = int(ck.get('ema_n_updates', 0))
         if 'optimizer' in ck:
             opt.load_state_dict(ck['optimizer'])
+        else:
+            print('[WARN] checkpoint has no optimizer state: resuming from a '
+                  'best.pt-style file restarts AdamW momentum and the LR schedule')
         if 'scheduler' in ck:
             sched.load_state_dict(ck['scheduler'])
+        if ck.get('scaler') is not None:
+            scaler.load_state_dict(ck['scaler'])
         if ck.get('rng') is not None:
             torch.set_rng_state(ck['rng'])
+        if ck.get('cuda_rng') is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(ck['cuda_rng'])
+        if ck.get('numpy_rng') is not None:
+            _set_np_rng_state_python(ck['numpy_rng'])
+        if ck.get('python_rng') is not None:
+            random.setstate(ck['python_rng'])
         start_epoch = int(ck.get('epoch', 0)) + 1
+        ep = start_epoch - 1
         step = int(ck.get('step', 0))
         best = float(ck.get('best', -1e9))
         print(f'resumed from {args.resume} at epoch {start_epoch} step {step} '
               f'(best={best:.4f})')
-
+    if start_epoch >= epochs:
+        # Resuming a run that already finished used to fall through the loop with
+        # `ep` unbound and crash on the final save.
+        print(f'nothing to do: checkpoint is at epoch {start_epoch} but '
+              f'num_epochs={epochs}. Nothing was trained.')
+        return 0
 
     # --------------------------------------------------------------- helpers
     def save(payload: dict, path: Path, keep_optim: bool = False) -> None:
@@ -316,9 +357,13 @@ def main(argv=None) -> int:
             payload = dict(payload, optimizer=opt.state_dict(),
                            scheduler=sched.state_dict(),
                            ema_n_updates=ema.n_updates,
+                           scaler=scaler.state_dict() if scaler.is_enabled() else None,
                            rng=torch.get_rng_state(),
+                           numpy_rng=_np_rng_state_python(),
+                           python_rng=random.getstate(),
                            cuda_rng=(torch.cuda.get_rng_state_all()
-                                     if torch.cuda.is_available() else None))
+                                     if torch.cuda.is_available() else None),
+                           total=total, warmup=warmup)
         tmp = path.with_suffix(path.suffix + '.tmp')
         torch.save(payload, tmp)
         os.replace(tmp, path)
@@ -362,13 +407,17 @@ def main(argv=None) -> int:
             full = M.summarise(pred, gt, anchor)
             roi_masked = M.summarise(pred, gt, anchor, mask=roi)
             if keys is None:
-                keys = list(full)
+                keys = [k for k in full if not k.endswith('_n') and k != 'n_cases']
                 for kk in keys:
                     acc[f'{kk}_full'] = []
                     acc[f'{kk}_roi'] = []
             for kk in keys:
-                acc[f'{kk}_full'].append((full[kk], n))
-                acc[f'{kk}_roi'].append((roi_masked[kk], int(has_roi.sum())))
+                # weight by the number of cases that actually contributed, not by
+                # the batch size (a batch can contain NaN/empty-ROI cases)
+                acc[f'{kk}_full'].append(
+                    (full[kk], full.get(f'{kk}_n', n)))
+                acc[f'{kk}_roi'].append(
+                    (roi_masked[kk], roi_masked.get(f'{kk}_n', int(has_roi.sum()))))
 
         if keys is None:
             return {}
@@ -378,9 +427,14 @@ def main(argv=None) -> int:
         if do_dtime:
             batch = next(iter(dl_val))
             batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
-            # ICCFlow.predict integrates using batch['times'], so the sweep only
-            # has to rewrite the last column (see metrics.delta_t_response).
-            out['dtime'] = M.delta_t_response(lambda b: ema.shadow.predict(b, n_steps=20), batch)
+            # Same implementation as src/eval.py: report both |pred-source| (the
+            # motion the network adds, ~0 for a v=0 model) and |pred-anchor|
+            # (which also contains the query-dependent source drift).
+            out['dtime'] = M.delta_t_response(
+                lambda b: ema.shadow.predict(b, n_steps=20), batch,
+                source_fn=lambda b: ema.shadow._source(b['history'], b['times'],
+                                                       b['vol_mask']),
+            )
         return out
 
     def _anchor(batch):
@@ -408,7 +462,8 @@ def main(argv=None) -> int:
         model.train()
         opt.zero_grad(set_to_none=True)
         micro = 0
-        for batch in dl_trn:
+        n_batches = len(dl_trn)
+        for bi, batch in enumerate(dl_trn):
             batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
             with torch.autocast(device_type=device.type, dtype=amp_dtype,
                                 enabled=amp_dtype is not None):
@@ -418,19 +473,19 @@ def main(argv=None) -> int:
             # the loop happily runs to completion and writes only last.pt.
             if not torch.isfinite(loss):
                 n_skipped += 1
-                print(f'  [WARN] non-finite loss at step {step}, skipping '
-                      f'({n_skipped} total)')
+                print(f'  [WARN] non-finite loss at epoch {ep} batch {bi}, '
+                      f'skipping ({n_skipped} total)')
+                # Any gradient accumulated for the current window is unusable.
+                # GradScaler has NOT been unscale_()d yet, so no update() needed.
                 opt.zero_grad(set_to_none=True)
                 micro = 0
-                step += 1
-                if step >= total:
-                    stop = True
-                    break
                 continue
 
             scaler.scale(loss).backward()
             micro += 1
-            if micro < grad_accum:
+            # Flush a partial window on the last batch so the remainder is not
+            # silently dropped (10 batches with grad_accum=3 used to train on 9).
+            if micro < grad_accum and bi != n_batches - 1:
                 continue
             micro = 0
 
@@ -439,12 +494,13 @@ def main(argv=None) -> int:
                                                 float(cfg.get('grad_clip', 1.0)))
             if not torch.isfinite(gn):
                 n_skipped += 1
-                print(f'  [WARN] non-finite grad norm at step {step}, skipping')
+                print(f'  [WARN] non-finite grad norm at epoch {ep} batch {bi}, '
+                      f'skipping ({n_skipped} total)')
+                # GradScaler's per-optimizer state is UNSCALED after unscale_();
+                # it MUST see update() before the next unscale_() or the next
+                # window raises "unscale_() has already been called".
+                scaler.update()
                 opt.zero_grad(set_to_none=True)
-                step += 1
-                if step >= total:
-                    stop = True
-                    break
                 continue
             scaler.step(opt)
             scaler.update()
@@ -459,6 +515,12 @@ def main(argv=None) -> int:
                 stop = True
                 break
 
+        if step == 0:
+            raise SystemExit(
+                'no optimizer step was taken in the first epoch -- the run '
+                'produced no learning at all. Check grad_accum / batch count / '
+                'non-finite losses.'
+            )
         do_dtime = dtime_every > 0 and (ep % dtime_every == 0 or ep == epochs - 1)
         do_eval = (eval_every <= 1 or ep % eval_every == 0
                    or ep == epochs - 1 or stop)
@@ -470,8 +532,11 @@ def main(argv=None) -> int:
                 if isinstance(v, float) and math.isfinite(v)))
             if 'dtime' in val:
                 dd = val['dtime']
-                print('    dtime disp: ' + ' '.join(f'{x:.4f}' for x in dd['displacement'])
-                      + f"  monotone={dd['monotone']:.2f}")
+                print('    dtime |pred-source|: '
+                      + ' '.join(f'{x:.4f}' for x in dd['displacement_from_source'])
+                      + f"  monotone={dd['monotone']:.2f}"
+                      + '   |pred-anchor|: '
+                      + ' '.join(f'{x:.4f}' for x in dd['displacement_from_anchor']))
             score = val.get('change_corr_roi')
             if score is None or not math.isfinite(score):
                 score = val.get('change_corr_full')
@@ -514,3 +579,4 @@ def main(argv=None) -> int:
 
 if __name__ == '__main__':
     raise SystemExit(main())
+

@@ -179,18 +179,53 @@ check('恒等预测器 win_rate = 0（严格 beats-floor 口径）', float(wr) =
 
 # ------------------------------------ F9: 平坦曲线不能被判成单调
 class FlatPredict:
+    """恒等预测器：无论查询时间怎么变，都输出最后一次观测。"""
+
     def __call__(self, batch):
-        return batch['history'][:, -1]                # 永远输出最后一帧
+        return batch['history'][:, -1]
+
+    def source(self, batch):
+        return batch['history'][:, -1]
 
 
 hist_flat = torch.zeros(1, 2, 1, D, H, W)
 hist_flat[0, 1] = 1.0
 b_flat = dict(history=hist_flat, times=torch.tensor([[1.0, 2.0, 9.0]]),
-              vol_mask=torch.ones(1, 3, dtype=torch.bool),
-              last_week=torch.tensor([2.0]))
-r = M.delta_t_response(FlatPredict(), b_flat, horizons=(1.0, 2.0, 4.0, 8.0))
+              vol_mask=torch.ones(1, 3, dtype=torch.bool))
+fp = FlatPredict()
+r = M.delta_t_response(fp, b_flat, horizons=(1.0, 2.0, 4.0, 8.0),
+                       source_fn=fp.source)
 check('F9 恒等预测器的 Δt 响应单调性 = 0（不是 1）', r['monotone'] == 0.0,
-      f"monotone={r['monotone']}  位移={[round(d, 6) for d in r['displacement']]}")
+      f"monotone={r['monotone']}")
+check('F9 恒等预测器相对源的位移恒为 0',
+      max(r['displacement_from_source']) == 0.0,
+      f"{[round(d, 8) for d in r['displacement_from_source']]}")
+check('F9 同时给出相对 anchor 的曲线', 'displacement_from_anchor' in r)
+
+# 一个"真的随时间外推"的假模型：位移必须严格增、单调性 = 1
+class LinearExtrap:
+    """假模型：输出 = 最后一次观测 + rate * 查询时间（随 h 线性增长）。"""
+
+    def __init__(self, rate=0.01):
+        self.rate = rate
+
+    def __call__(self, batch):
+        base = batch['history'][:, -1]
+        t = batch['times'][:, -1]
+        return base + self.rate * t.view(-1, 1, 1, 1, 1)
+
+    def source(self, batch):
+        return batch['history'][:, -1]
+
+
+le = LinearExtrap()
+r2 = M.delta_t_response(le, b_flat, horizons=(1.0, 2.0, 4.0, 8.0),
+                        source_fn=le.source)
+check('F9 真外推模型的单调性 = 1', r2['monotone'] == 1.0, f"{r2['monotone']}")
+check('F9 真外推模型的位移严格递增',
+      all(b > a for a, b in zip(r2['displacement_from_source'],
+                                r2['displacement_from_source'][1:])),
+      f"{[round(d, 5) for d in r2['displacement_from_source']]}")
 
 print('\n' + ('ALL OK' if ok else 'SOME FAILED'))
 sys.exit(0 if ok else 1)

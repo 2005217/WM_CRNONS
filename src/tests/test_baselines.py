@@ -89,7 +89,15 @@ check('lci 在有 pad 时仍取最后真实帧',
 check('mean 忽略 pad 槽', abs(float(baseline_mean(hist3, mask_pad).mean()) - 1.0) < 1e-6)
 
 # ============================================== last_valid_index 边界
-check('全 False 行不崩', int(last_valid_index(torch.zeros(1, 3, dtype=torch.bool))) == 0)
+check('全 False 行返回 -1（不再静默当成 0 号槽）',
+      int(last_valid_index(torch.zeros(1, 3, dtype=torch.bool))) == -1)
+# 全 padding 行在基线里必须报错，而不是拿零体积当真值
+try:
+    baseline_lci(torch.stack([vol(0.5)], 0).unsqueeze(0),
+                 torch.zeros(1, 2, dtype=torch.bool))
+    check('全 padding 行在 lci 里报错', False)
+except ValueError:
+    check('全 padding 行在 lci 里报错', True)
 check('左补齐取最后真实位', int(last_valid_index(
     torch.tensor([[False, True, True]]))) == 2)
 check('右补齐取最后真实位', int(last_valid_index(

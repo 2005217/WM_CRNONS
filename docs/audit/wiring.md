@@ -1,12 +1,12 @@
 # ICC-WM 接通链路审计报告（eval.py / baselines.py / train.py 增强 / test_pipeline.py / 配置 / HPO）
 
-- **审计对象**：`D:\WM_NESDE\WM_ICC`，审计时 HEAD = **3ae653c**（`fix(baselines/metrics): linear 的负 dt 不再爆炸；win_rate 剔除 NaN case`），工作树干净。
-- **审查期间仓库在动**：审计开始时 HEAD 是 `3041c62`，期间作者自审提交了 `53dabca`（last.pt 补 optimizer/scheduler/EMA/RNG）、`3ae653c`（linear 负 dt、win_rate NaN 口径）。本报告**所有条目都在 3ae653c 上重新运行验证**；若之后仍有提交，请用文末的脚本重跑复核（脚本已留在工作区）。
+- **审计对象**：`D:\WM_NESDE\WM_ICC`，最终核对 HEAD = **cf111a1**（`fix(eval): Δτ 扫描拆成"相对源的位移"与"相对最后一次观测的位移"`），工作树干净。
+- **审查期间仓库在动**：审计开始时 HEAD 是 `3041c62`，期间作者自审提交了 `53dabca`（last.pt 补 optimizer/scheduler/EMA/RNG）、`3ae653c`（linear 负 dt、win_rate NaN 口径）、`cf111a1`（Δτ 源漂移拆分，并顺带把本报告初版入库）。本报告**所有条目都在 cf111a1 上重新运行验证**；发现 10 已按 cf111a1 改写为"剩余问题"。若之后仍有提交，请用工作区脚本重跑复核。
 - **范围**：`src/eval.py`、`src/utils/baselines.py`、`src/tests/test_pipeline.py`（新增）；`src/train.py`（AMP / grad_accum / resume / early stop / dtime 日志 / 配置键校验）；`src/methods/icc_flow.py::predict_at`；`configs/lumiere.yaml`；`scripts/hpo_stage1.sh`。`utils/metrics.py`、`data_loaders/lumiere_pairs.py`、`utils/ema.py` 仅作为口径参照读取。
 - **环境**：`D:\ANACONDA\envs\ode\python.exe`（torch 2.13.0+cpu / numpy 2.2.6 / PyYAML），**无 CUDA、无真实 LUMIERE 数据**。
 - **方法**：逐行阅读 + 全部结论用真实执行验证。真实跑了：`src/train.py`（合成 np.save split，多种 override）、`src/eval.py`（真实 best.pt + 含空 ROI 的 tst split）、`scripts/hpo_stage1.sh`（Git Bash 沙箱 + stub python，覆盖成功/崩溃/SIGKILL/无 done-in/缺环境变量 5 种）、6 套测试；其余用构造 batch / 构造 checkpoint / CPU 版 GradScaler 状态机复现。
-- **证据脚本**（工作区，不入库）：`_review_wiring.py` ~ `_review_wiring9.py`、`_review_workers.py`、`_review_mkdata.py`、`_hpo_test.sh`；运行产物在 `_review_tmp/`、`_hpo_sandbox/`。
-- **当前测试状态（HEAD 3ae653c）**：6 套全过 —— `test_pipeline`（端到端）、`test_baselines`（14 OK）、`test_pairs`（25）、`test_fixes`（11）、`test_attention`（8）、`test_icc_flow`（17）。
+- **证据脚本**（工作区，不入库）：`_review_wiring.py` ~ `_review_wiring10.py`、`_review_workers.py`、`_review_mkdata.py`、`_hpo_test.sh`；运行产物在 `_review_tmp/`、`_hpo_sandbox/`。
+- **当前测试状态（HEAD cf111a1）**：6 套全过 —— `test_pipeline`（端到端）、`test_baselines`（14 OK）、`test_pairs`（25）、`test_fixes`（11）、`test_attention`（8）、`test_icc_flow`（17）。
 
 ## 严重性汇总
 
@@ -154,7 +154,7 @@
 
 ## 发现 8
 - **严重性**: P2
-- **位置**: `src/eval.py:274-284`
+- **位置**: `src/eval.py:298-308`
 - **类别**: BUG（结果覆盖 / 可追溯性）
 - **现象**: `--out` 默认 `eval/{split}`，无时间戳/run 标签，且 `summary.json`、`per_case.csv` 都是 `'w'` 直接覆盖。对同一 split 评估第二个 checkpoint 会静默覆盖第一个。
 - **原因**: 输出目录只按 split 命名；没有"目标已存在"检查。
@@ -182,23 +182,32 @@
 
 ## 发现 10
 - **严重性**: P2
-- **位置**: `src/eval.py:176-198`（`delta_t_sweep`）、`src/train.py:378-383`（训练期 dtime）
-- **类别**: 指标口径错（诊断语义被 source 漂移 + OOD 查询时间污染）
-- **现象**: 两边都只对**第一个 batch**（bs=2，2 个病人）做 sweep；`displacement = mean|pred(t_last+h) - anchor|` 里包含 query-time-dependent **source 自身的漂移**（`build_source` 的权重随查询时间变化），并不纯粹是"学到的进展"；eval.py 的 horizons `(4,13,26,52,104)` 是**绝对周数**加到 `t_last` 上，104 周 = 2 年，远超出观测随访范围；train.py 用另一组 horizons `(4,8,16,32)` 且硬编码 `n_steps=20`。同一个"诊断"有两份实现、两套 horizons，口径不统一。
-- **原因**: dtime 的本意是"固定 history，只改 query time"，但输出位移没有扣掉 source 随查询时间的变化；也没有约束查询时间在训练分布内。`docs/audit/data.md` F9 早已给过同一建议（用 `pred(h)-pred(0)` 作参考、报告曲线本身而不是单一 monotone）。
-- **验证**（真实 best.pt + tst 第一个 batch；`|source-anchor|` 随 h 单调增长，`|pred-anchor|` 反过来下降）:
+- **位置**: `src/eval.py:176-222`（`delta_t_sweep`，cf111a1 后）、`src/train.py:378-383`（训练期 dtime 仍用旧口径）、`src/utils/metrics.py:131-173`（`delta_t_response` 未同步）
+- **类别**: 指标口径错（源漂移的核心已修，但 train 侧未同步 + 仍有 OOD/单 batch/噪声源问题）
+- **现象**: cf111a1 已把 eval 侧拆成 `|pred - source(h)|`（模型自己的运动，`v=0` 时恒 0）与 `|pred - last_obs|`（含源漂移）+ `source_drift`，并把 monotone 改到 from_source 上——这部分**已验证修好**（见验证 M1）。仍存在的剩余问题：
+  1. **train.py 侧的 dtime 没有同步**：`train.py:383` 仍调用 `M.delta_t_response`（`utils/metrics.py:131-173`，anchor 口径、返回键 `displacement`），训练日志里打印的位移/单调性仍然混着源漂移；而 `docs/EXPERIMENT_PLAN.md:136` 把"Δτ-response 单调性"当"检测是否学到变化"的判据。也就是说 eval 与 train 报的量不同、键名不同（`displacement` vs `displacement_from_source/anchor/source_drift`），`best.pt` 里 `val['dtime']` 与 eval 的 `summary.json['dtime']` 结构不一致。
+  2. 仍只对**第一个 batch** 做 sweep（bs=2，2 个病人，`src/eval.py:195`），统计噪声大。
+  3. horizons `(4,13,26,52,104)` 仍是**绝对周数**加到 `t_last` 上，104 周 = 2 年；真实 tst 观测周 5..55 时查询周被推到 109/130，完全在分布外（OOD），却仍参与 monotone。
+  4. 新实现直接调用私有 `model._source(...)`（`src/eval.py:209`）；对 `source_mode='noise'`（config 注释里的合法选项）`_source` 每次调用都重新抽噪声，sweep 里的 `_source` 与 `predict()` 内部各抽一次 → `displacement_from_source` 实测 ~1.0-1.2，完全无意义（见验证 M2）。
+  5. `summary.json` 的 `dtime` schema 变了（旧键 `displacement` 不存在了）；仓库内已同步（test_pipeline 更新），但任何外部读旧键的脚本会 KeyError。
+- **原因**: 核心修法只改了 eval 的一份实现；`metrics.delta_t_response` 与 train.py 的调用点没有同步；`next(iter(loader))` 只为省算力；horizons 是手写常量；`_source` 是确定性假设不成立（noise 模式）。
+- **验证**（HEAD cf111a1）:
   ```
-    h   query_week        |source-anchor|  |pred-anchor|  |pred(h)-pred(0)|
-    4   [9.0, 30.0]          0.000000        0.008365        0.000010
-    13  [18.0, 39.0]         0.000002        0.008363        0.000007
-    26  [31.0, 52.0]         0.000025        0.008340        0.000016
-    52  [57.0, 78.0]         0.000135        0.008232        0.000129
-    104 [109.0, 130.0]       0.000435        0.007960        0.000436
-  # tst 观测周范围 5..55；h=104 的查询周 109/130 完全在分布外
-  # train.py: M.delta_t_response horizons=[4,8,16,32] displacement ~0.00837 恒定, monotone=0
-  # eval.py : horizons=[4,13,26,52,104] displacement 0.0084->0.0080, monotone=0
+  # M1 构造 v==0 模型（predict 返回与 _source 完全相同）：
+  displacement_from_source = [0.0, 0.0, 0.0, 0.0, 0.0]   # 修好了
+  displacement_from_anchor = [0.004,0.013,0.026,0.052,0.104]
+  source_drift             = [0.004,0.013,0.026,0.052,0.104]  # == from_anchor
+  monotone (from_source)   = 0.0
+  # 真实 best.pt + tst（eval.py 实跑）：
+  dtime keys = ['displacement_from_anchor','displacement_from_source',
+                'horizons','monotone','source_drift']
+  from_source = 0.008365 恒定（该模型输出与 query time 几乎无关）; monotone=0
+  from_anchor = 0.008365 -> 0.007960（下降，源漂移）; source_drift 0 -> 0.000435
+  query weeks for h=104: [109.0, 130.0]（tst 观测周 5..55）
+  # M2 real ICCFlow(source_mode='noise')：from_source=[1.19,1.15,1.04,1.07,1.16]
+  # M3 train.py 旧口径：metrics.delta_t_response keys=['displacement','horizons','monotone']
   ```
-- **建议**: ① 用 `pred(h) - pred(0)`（h=0 即保持原 query 周）或扣掉 `|source(h)-anchor|` 作为"模型认为的变化"；② horizons 改成"相对 target 周"或限制在观测到的随访 dt 分位数内（104 周只用于标出 panic 区并明确标注 OOD）；③ 只保留一份实现（`metrics.delta_t_response`），在一个固定子集（比如整个 val，或至少 N 个 batch）上算，train/eval 的 horizons 统一；④ train.py 的 `n_steps=20` 改为 `cfg['n_eval_steps']`。
+- **建议**: ① `metrics.delta_t_response` 与 eval.py 的新口径合并成**一份**，train.py 调用同一个函数（并在 `best.pt` 里存同一 schema）；② horizons 改成"相对 target 周"或限制在观测到的 dt 分位数内（104 周只用来说明 panic，并显式标 OOD）；③ sweep 至少跨 N 个 batch 或在全 val/tst 上聚合；④ 避免调私有 `_source`：让 `predict` 返回 `(pred, source)` 或加一个 `predict_with_source`，并为 `source_mode='noise'` 禁用/单独解释 from_source；⑤ 若保留旧键，可在 summary 里同时写 `displacement`（= from_anchor）做兼容。
 
 ## 发现 11
 - **严重性**: P2
@@ -248,12 +257,12 @@
 
 ## 发现 14
 - **严重性**: P2
-- **位置**: `src/tests/test_pipeline.py:144-175`
+- **位置**: `src/tests/test_pipeline.py:144-176`
 - **类别**: 测试缺口（新接通的链路几乎没有行为断言）
-- **现象**: end-to-end 测试对 eval.py 只断言了：退出码 0、文件存在/非空、method 集合、`dtime` 存在且长度 5、LCI 的 change_corr≈0。以下都**没有**覆盖：空 ROI / `win_rate_roi` 聚合（正是 3ae653c 之前静默错的那个量，当时测试仍然全绿）、`--limit-batches`、`--which model`、`--resume`（发现 1 会崩）、`save_every`、`percent`、`grad_accum` 步数、`--smoke` + `in_shape`、per_case.csv 与 summary 的一致性、Δτ 语义。`dtime` 只断言 `len==5`，曲线是不是单调、位移是否为 0 都不断言。
+- **现象**: end-to-end 测试对 eval.py 只断言了：退出码 0、文件存在/非空、method 集合、`dtime` 里几个键存在且长度 5、LCI 的 change_corr≈0。以下都**没有**覆盖：空 ROI / `win_rate_roi` 聚合（正是 3ae653c 之前静默错的那个量，当时测试仍然全绿）、`--limit-batches`、`--which model`、`--resume`（发现 1 会崩）、`save_every`、`grad_accum` 步数、`--smoke` + `in_shape`、per_case.csv 与 summary 的一致性、Δτ 数值语义。cf111a1 后新增的 Δτ 断言仍然只检查 `displacement_from_source`/`source_drift`/`displacement_from_anchor` **三个键存在**，不检查"v=0 模型 from_source≈0""曲线随 h 单调"这类数值性质；源漂移这个缺陷本身又是作者自审（不是测试）发现的。
 - **原因**: 测试目标是"链路不崩"，不是"链路算对"；且新增的 `test_baselines.py` 只覆盖 metrics/baselines 层，不覆盖 eval.py 的聚合与 CLI 分支。
-- **验证**: HEAD 3ae653c 之前（`3041c62`/`53dabca`）win_rate_roi 聚合偏差 ≥25% 时，`test_pipeline` 六套全绿（作者自审/本审计都是另跑脚本才发现的）。
-- **建议**: 至少补两条回归：① 构造含空 ROI 的小 split，断言 `summary['win_rate_model_roi'] == 从 per-case 复算的 case-level 值`；② `--resume` 从完成 run 恢复返回 0 而不是 traceback；③ 用 fake model 断言 Δτ 曲线在"时间线性外推"模型下 monotone==1、恒等模型下位移全 0。
+- **验证**: `cf111a1` 提交信息自述"自审发现 Δτ 扫描的口径缺陷"；本审计在 `3ae653c` 上实测该缺陷（`v=0` 模型 from_anchor 仍从 0.004 漂到 0.104）时，仓库原有 6 套测试全绿。
+- **建议**: 至少补三条回归：① 构造含空 ROI 的小 split，断言 `summary['win_rate_model_roi'] == 从 per-case 复算的 case-level 值`；② `--resume` 从完成 run 恢复返回 0 而不是 traceback；③ 用 fake model 断言 Δτ：`predict==source` 的模型 `displacement_from_source` 全 0、`displacement_from_anchor` 随 h 增长；"恒速外推"模型 from_source 随 h 严格增、monotone==1。此外覆盖 `--limit-batches`/`--which model`/`--smoke+in_shape`。
 
 ## 发现 15
 - **严重性**: P2
@@ -306,12 +315,12 @@
 
 ## 发现 19
 - **严重性**: P2
-- **位置**: `src/eval.py:59-82`（`build_model` 复制）、`src/eval.py:176-198`（`delta_t_sweep` 复制）、`src/eval.py:162-168` 与 `src/train.py:326-333`（`_nanavg` 复制）
+- **位置**: `src/eval.py:59-82`（`build_model` 复制）、`src/eval.py:176-222`（`delta_t_sweep` 复制）、`src/eval.py:162-168` 与 `src/train.py:326-333`（`_nanavg` 复制）
 - **类别**: 效率/可维护性
-- **现象**: `eval.py` 重新实现了 `train.py` 的 `build_model`（20 个 cfg 键的映射逐字重复）；Δτ sweep 又重写了一遍 `metrics.delta_t_response`（且 horizons/参考量不同，见发现 10）；`evaluate` 的加权平均在两处各写一份。任何一处口径修改（例如发现 6/12 的修复）都要同步两份，已经出现过 `win_rate` 修复只改 metrics 层、eval/train 两份 `_nanavg` 仍各自假设 count 的情况。
-- **原因**: 新文件从 train.py 复制而不是 import（train.py 有 `main()` 但 import 无副作用，可以直接 import）。
-- **验证**: `grep -n "def build_model" src/train.py src/eval.py` 两处；`def _nanavg`/`def nanavg` 两处；两套 horizons 见发现 10 的输出。
-- **建议**: `eval.py` 从 `train.py` import `build_model`/`_nanavg`（或抽到 `utils/`）；Δτ 只保留 `metrics.delta_t_response` 一份，train/eval 调同一个函数。
+- **现象**: `eval.py` 重新实现了 `train.py` 的 `build_model`（20 个 cfg 键的映射逐字重复）；Δτ sweep 又重写了一遍 `metrics.delta_t_response`——cf111a1 只改了 eval 的这份（新增 `displacement_from_source/source_drift`），metrics 的旧实现仍是 anchor 口径、键名 `displacement`，导致 **eval 与 train 报同一个"Δτ 响应"却是两个量/两套 schema**（见发现 10）；`evaluate` 的加权平均也在两处各写一份。任何一处口径修改都要同步两份：`win_rate` 修复只改了 metrics 层，eval/train 两份 `_nanavg` 仍各自假设 count；Δτ 修复只改了 eval 层，train 侧没跟上。
+- **原因**: 新文件从 train.py 复制而不是 import（train.py 有 `main()` 但 import 无副作用，可以直接 import）；Δτ 有两份独立实现。
+- **验证**: `grep -n "def build_model" src/train.py src/eval.py` 两处；`def _nanavg`/`def nanavg` 两处；`delta_t_response`（metrics.py:131-173，键 `displacement`）与 `delta_t_sweep`（eval.py:176-222，键 `displacement_from_source/...`）两套 schema。
+- **建议**: `eval.py` 从 `train.py` import `build_model`/`_nanavg`（或抽到 `utils/`）；Δτ 只保留一份实现（`metrics.delta_t_response` 改成 from_source 口径），train/eval 调同一个函数。
 
 ## 发现 20
 - **严重性**: P2
@@ -334,7 +343,7 @@
 
 ## 发现 R1
 - **严重性**: 合理
-- **位置**: `src/eval.py:90-129,201-217`
+- **位置**: `src/eval.py:90-130,225-241`
 - **类别**: 合理
 - **现象/结论**: `evaluate()` 的 `keys` 初始化与 `setdefault` 路径完整：第一个 batch 的 model 建 key，后续 lci/mean/linear 全部补齐；`markdown_table` 的 `f'{k}_{name}_full/roi'` 与 summary 键严格一致，不会出现 `n/a` 或 KeyError。
 - **验证**:
@@ -377,7 +386,7 @@
 
 ## 发现 R4
 - **严重性**: 合理
-- **位置**: `src/eval.py:259-271`
+- **位置**: `src/eval.py:283-292`
 - **类别**: 合理
 - **现象/结论**: `--limit-batches` 用生成器包 loader 可正常工作；`n_cases` 按真实 case 数累计，summary 键仍完整，`delta_t_sweep` 仍用原 loader 的第一个 batch（不受 limit 影响）。
 - **验证**:

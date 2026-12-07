@@ -45,7 +45,7 @@ def load_checkpoint(path: str, cfg: dict, device: torch.device, which: str = 'em
     ``which='ema'`` restores the EMA shadow (what validation selected on);
     ``which='model'`` restores the raw training weights.
     """
-    ck = torch.load(path, map_location='cpu', weights_only=False)
+    ck = torch.load(path, map_location='cpu', weights_only=True)
     ck_cfg = ck.get('cfg', cfg)
     model = build_model(ck_cfg).to(device)
     state = ck.get(which) or ck.get('model')
@@ -121,12 +121,13 @@ def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
             full = M.summarise(pred, gt, anchor)
             roi_m = M.summarise(pred, gt, anchor, mask=roi)
             if keys is None:
-                keys = list(full)
-            # setdefault for *every* method/batch: the first batch used to
-            # create only the 'model' keys and then KeyError on 'lci'.
+                keys = [k for k in full if not k.endswith('_n') and k != 'n_cases']
+            # weight by valid cases, not by batch size (batches can mix NaN cases)
             for kk in keys:
-                acc.setdefault(f'{kk}_{name}_full', []).append((full[kk], b))
-                acc.setdefault(f'{kk}_{name}_roi', []).append((roi_m[kk], n_roi))
+                acc.setdefault(f'{kk}_{name}_full', []).append(
+                    (full[kk], full.get(f'{kk}_n', b)))
+                acc.setdefault(f'{kk}_{name}_roi', []).append(
+                    (roi_m[kk], roi_m.get(f'{kk}_n', n_roi)))
 
         # per-case rows (model + each baseline)
         for i in range(b):
@@ -173,53 +174,40 @@ def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
     return summary, rows
 
 
-@torch.no_grad()
 def delta_t_sweep(model: ICCFlow, loader: DataLoader, device: torch.device,
-                  n_steps: int, horizons: tuple[float, ...] = (4, 13, 26, 52, 104)):
-    """Fixed history, swept query time.
+                  n_steps: int, horizons: tuple[float, ...] = (4, 13, 26, 52, 104),
+                  max_batches: int = 0) -> dict:
+    """Fixed history, swept query time -- delegates to ``metrics.delta_t_response``.
 
-    Returns **two** displacement curves, because they answer different questions:
-
-    ``displacement_from_anchor`` -- ``|pred - last_observed|``.  This is what a
-    clinician would ask ("how much did this patient change"), but it mixes the
-    model's own motion with a **source drift**: the BioFlow-style weighted source
-    depends on the query time (its bandwidth is ``sqrt(sigma_b * min|dt|)``), so
-    even a model that outputs zero velocity produces a non-flat curve here.
-
-    ``displacement_from_source`` -- ``|pred - source(h)|``.  This isolates the
-    movement the network actually adds and is the honest "did it learn to move"
-    measure.  A ``v = 0`` model gives exactly 0 at every horizon.
-
-    ``monotone`` is computed on ``displacement_from_source`` for that reason.
+    Kept as a thin wrapper so train.py and eval.py report the *same* two curves
+    (``displacement_from_source`` / ``displacement_from_anchor``) instead of two
+    different metrics under the same name.
     """
-    batch = next(iter(loader))
-    batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
-    hist = batch['history']
-    v = hist.shape[1]
-    ar = torch.arange(hist.shape[0], device=device)
-    last = last_valid_index(batch['vol_mask'][:, :v])
-    anchor = hist[ar, last]
-    t_last = batch['times'][ar, last]
-
-    from_anchor, from_source, src_mag = [], [], []
-    for h in horizons:
-        b2 = dict(batch)
-        b2['times'] = batch['times'].clone()
-        b2['times'][:, -1] = t_last + float(h)
-        src = model._source(b2['history'], b2['times'], b2['vol_mask'])
-        pred = model.predict(b2, n_steps=n_steps)
-        from_anchor.append(float((pred - anchor).abs().mean().item()))
-        from_source.append(float((pred - src).abs().mean().item()))
-        src_mag.append(float((src - anchor).abs().mean().item()))
-
-    tol = 1e-8
-    mono = sum(1 for a, b in zip(from_source, from_source[1:]) if b > a + tol) \
-        / max(1, len(from_source) - 1)
-    return {'horizons': list(horizons),
-            'displacement_from_anchor': from_anchor,
-            'displacement_from_source': from_source,
-            'source_drift': src_mag,
-            'monotone': mono}
+    if max_batches and max_batches > 0:
+        batches = [b for i, b in enumerate(loader) if i < max_batches]
+    else:
+        batches = list(loader)
+    merged = {'horizons': list(horizons),
+              'displacement_from_source': [], 'displacement_from_anchor': [],
+              'source_drift': [], 'monotone': None, 'n_batches': len(batches)}
+    monos = []
+    for batch in batches:
+        batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
+        r = M.delta_t_response(
+            lambda b: model.predict(b, n_steps=n_steps), batch, horizons,
+            source_fn=lambda b: model._source(b['history'], b['times'], b['vol_mask']),
+        )
+        for key in ('displacement_from_source', 'displacement_from_anchor',
+                    'source_drift'):
+            merged[key].append(r[key])
+        monos.append(r['monotone'])
+    if not batches:
+        return merged
+    for key in ('displacement_from_source', 'displacement_from_anchor', 'source_drift'):
+        arr = torch.tensor(merged[key], dtype=torch.float64).mean(0).tolist()
+        merged[key] = arr
+    merged['monotone'] = sum(monos) / len(monos)
+    return merged
 
 
 def markdown_table(summary: dict, names: tuple[str, ...]) -> str:
@@ -254,6 +242,10 @@ def main(argv=None) -> int:
     ap.add_argument('--n-steps', type=int, default=None)
     ap.add_argument('--limit-batches', type=int, default=0,
                     help='0 = all (default). Useful for a quick sanity run.')
+    ap.add_argument('--dtime-batches', type=int, default=0,
+                    help='batches used by the Delta-tau sweep; 0 = all')
+    ap.add_argument('--force', action='store_true',
+                    help='overwrite an existing --out directory')
     args = ap.parse_args(argv)
 
     import yaml
@@ -292,10 +284,19 @@ def main(argv=None) -> int:
         dl_eval = dl
 
     summary, rows = evaluate(model, dl_eval, device, n_steps, baselines)
-    dt = delta_t_sweep(model, dl, device, n_steps)
+    dt = delta_t_sweep(model, dl, device, n_steps,
+                       max_batches=int(args.dtime_batches))
 
     names = ('model',) + baselines
-    out_dir = Path(args.out or f'eval/{args.split}')
+    # Default output goes *under* the checkpoint name so evaluating a second
+    # model on the same split cannot silently overwrite the first one's results.
+    if args.out:
+        out_dir = Path(args.out)
+    else:
+        stem = Path(ckpt).parent.name or 'run'
+        out_dir = Path('eval') / args.split / f'{stem}_step{ck.get("step", "?")}'
+    if out_dir.exists() and any(out_dir.iterdir()) and not args.force:
+        raise SystemExit(f'{out_dir} already exists; pass --out or --force to overwrite')
     out_dir.mkdir(parents=True, exist_ok=True)
     with open(out_dir / 'summary.json', 'w', encoding='utf-8') as f:
         json.dump({'checkpoint': ckpt, 'which': args.which, 'split': args.split,
