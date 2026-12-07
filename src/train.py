@@ -49,6 +49,21 @@ def load_config(path: str) -> dict:
         return yaml.safe_load(f)
 
 
+def build_model_empty_keys() -> set:
+    """Config keys that ``build_model`` + the training loop actually consume."""
+    return {
+        'model_type', 'in_shape', 'in_ch', 'patch', 'enc_channels', 'dec_channels',
+        'depth', 'width', 'heads', 'mlp_ratio', 'dropout', 'drop_path',
+        'dt0_weeks', 'sigma_max', 'sigma_schedule', 'source_mode',
+        'source_sigma_b', 'source_noise', 'source_aug_prob',
+        'identity_hinge_w', 'seg_aux_w', 'n_infer_steps', 'n_eval_steps',
+        'protocol', 'max_k', 'bucket_weeks', 'batch_size', 'num_workers',
+        'lr', 'weight_decay', 'num_epochs', 'warmup_ratio', 'grad_clip',
+        'ema_decay', 'log_interval', 'val_batches', 'seed', 'save_dir',
+        'dataset_location',
+    }
+
+
 def build_model(cfg: dict) -> ICCFlow:
     keys = dict(
         in_shape=tuple(cfg.get('in_shape', (96, 96, 64))),
@@ -162,6 +177,16 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     cfg = parse_overrides(load_config(args.config), args.override)
+    # Reject silently-ignored config keys instead of running with defaults that
+    # the YAML does not actually control.
+    model_type = str(cfg.get('model_type', 'icc_flow'))
+    if model_type != 'icc_flow':
+        raise SystemExit(f"model_type must be 'icc_flow' (this repo only has that "
+                         f"method), got {model_type!r}")
+    known = set(build_model_empty_keys())
+    unknown = [k for k in cfg if k not in known]
+    if unknown:
+        print(f'[WARN] config keys not consumed by train.py: {unknown}')
     torch.manual_seed(int(cfg.get('seed', 0)))
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     out_dir = Path(args.out or cfg.get('save_dir', 'checkpoints/lumiere_icc'))
