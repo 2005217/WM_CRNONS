@@ -25,10 +25,12 @@ import argparse
 import json
 import math
 import os
+import random
 import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
@@ -60,8 +62,27 @@ def build_model_empty_keys() -> set:
         'protocol', 'max_k', 'bucket_weeks', 'batch_size', 'num_workers',
         'lr', 'weight_decay', 'num_epochs', 'warmup_ratio', 'grad_clip',
         'ema_decay', 'log_interval', 'val_batches', 'seed', 'save_dir',
-        'dataset_location',
+        'dataset_location', 'amp', 'grad_accum', 'patience', 'min_epochs',
+        'dtime_every', 'dtime_batch', 'eval_every', 'amp_dtype',
     }
+
+
+def _amp_dtype(cfg: dict, device: torch.device):
+    """Return the autocast dtype, or None to stay in fp32.
+
+    bf16 is preferred over fp16 on Ampere+ because it needs no GradScaler and
+    the ConvStem activations are the memory hog; on CPU we keep fp32 (bf16 CPU
+    conv is slow and the smoke path does not need it).
+    """
+    if not cfg.get('amp', True) or device.type != 'cuda':
+        return None
+    want = str(cfg.get('amp_dtype', 'bf16')).lower()
+    if want == 'fp16':
+        return torch.float16
+    if not torch.cuda.is_bf16_supported():
+        print('[WARN] bf16 not supported on this GPU, falling back to fp16')
+        return torch.float16
+    return torch.bfloat16
 
 
 def build_model(cfg: dict) -> ICCFlow:
@@ -174,6 +195,8 @@ def main(argv=None) -> int:
     ap.add_argument('--max-steps', type=int, default=None)
     ap.add_argument('--override', default=None,
                     help='comma separated key=value overrides, e.g. depth=6,width=384')
+    ap.add_argument('--resume', default=None,
+                    help='resume from a last.pt written by this script')
     args = ap.parse_args(argv)
 
     cfg = parse_overrides(load_config(args.config), args.override)
@@ -187,10 +210,16 @@ def main(argv=None) -> int:
     unknown = [k for k in cfg if k not in known]
     if unknown:
         print(f'[WARN] config keys not consumed by train.py: {unknown}')
-    torch.manual_seed(int(cfg.get('seed', 0)))
+    seed = int(cfg.get('seed', 0))
+    torch.manual_seed(seed)
+    random.seed(seed)
+    np.random.seed(seed)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    amp_dtype = _amp_dtype(cfg, device)
+    grad_accum = max(1, int(cfg.get('grad_accum', 1)))
     out_dir = Path(args.out or cfg.get('save_dir', 'checkpoints/lumiere_icc'))
     out_dir.mkdir(parents=True, exist_ok=True)
+    print(f'device={device}  amp={amp_dtype}  grad_accum={grad_accum}  seed={seed}')
     print(json.dumps({k: v for k, v in cfg.items() if not isinstance(v, (list, tuple))},
                      ensure_ascii=False, indent=2)[:1200])
 
@@ -223,8 +252,9 @@ def main(argv=None) -> int:
         print('[WARN] e(dt) table is empty -- identity hinge will be inert')
 
     bs = int(cfg.get('batch_size', 2))
+    nw = int(cfg.get('num_workers', 0))
     dl_trn = DataLoader(ds_trn, batch_size=bs, shuffle=True, collate_fn=collate,
-                        num_workers=int(cfg.get('num_workers', 0)), drop_last=False)
+                        num_workers=nw, drop_last=False, persistent_workers=nw > 0)
     dl_val = DataLoader(ds_val, batch_size=bs, shuffle=False, collate_fn=collate,
                         num_workers=0)
 
@@ -236,8 +266,8 @@ def main(argv=None) -> int:
 
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get('lr', 1e-4)),
                             weight_decay=float(cfg.get('weight_decay', 0.01)))
-    epochs = int(cfg.get('num_epochs', 100))
-    steps_per_epoch = max(1, len(dl_trn))
+    epochs = int(cfg.get('num_epochs', 150))
+    steps_per_epoch = max(1, len(dl_trn) // grad_accum)
     total = steps_per_epoch * epochs
     # ``is not None`` rather than truthiness: ``--max-steps 0`` used to be falsy
     # and silently ran the full schedule.
@@ -245,7 +275,7 @@ def main(argv=None) -> int:
         if args.max_steps < 1:
             raise SystemExit(f'--max-steps must be >= 1, got {args.max_steps}')
         total = min(total, args.max_steps)
-    warmup = int(float(cfg.get('warmup_ratio', 0.1)) * total)
+    warmup = int(float(cfg.get('warmup_ratio', 0.05)) * total)
 
     def lr_at(step: int) -> float:
         if step < warmup:
@@ -254,6 +284,30 @@ def main(argv=None) -> int:
         return 0.5 * (1 + math.cos(math.pi * min(1.0, p)))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
+    scaler = torch.cuda.amp.GradScaler(enabled=(amp_dtype is torch.float16))
+
+    # ------------------------------------------------------------- resume
+    start_epoch = 0
+    step = 0
+    best = -1e9
+    if args.resume:
+        ck = torch.load(args.resume, map_location='cpu', weights_only=False)
+        model.load_state_dict(ck['model'])
+        if 'ema' in ck:
+            ema.shadow.load_state_dict(ck['ema'])
+            ema.n_updates = int(ck.get('ema_n_updates', 0))
+        if 'optimizer' in ck:
+            opt.load_state_dict(ck['optimizer'])
+        if 'scheduler' in ck:
+            sched.load_state_dict(ck['scheduler'])
+        if ck.get('rng') is not None:
+            torch.set_rng_state(ck['rng'])
+        start_epoch = int(ck.get('epoch', 0)) + 1
+        step = int(ck.get('step', 0))
+        best = float(ck.get('best', -1e9))
+        print(f'resumed from {args.resume} at epoch {start_epoch} step {step} '
+              f'(best={best:.4f})')
+
 
     # --------------------------------------------------------------- helpers
     def save(payload: dict, path: Path, keep_optim: bool = False) -> None:
@@ -340,31 +394,46 @@ def main(argv=None) -> int:
         return hist[torch.arange(hist.shape[0], device=hist.device), idx]
 
     # ------------------------------------------------------------------ train
-    step = 0
-    best = -1e9
     t0 = time.time()
     stop = False
     n_skipped = 0
-    for ep in range(epochs):
+    bad_epochs = 0
+    patience = int(cfg.get('patience', 30))
+    min_epochs = int(cfg.get('min_epochs', 20))
+    dtime_every = int(cfg.get('dtime_every', 0))
+    eval_every = max(1, int(cfg.get('eval_every', 1)))
+
+    for ep in range(start_epoch, epochs):
         model.train()
+        opt.zero_grad(set_to_none=True)
+        micro = 0
         for batch in dl_trn:
             batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
-            resp = model.training_step(batch)
-            loss = resp['loss']
+            with torch.autocast(device_type=device.type, dtype=amp_dtype,
+                                enabled=amp_dtype is not None):
+                resp = model.training_step(batch)
+                loss = resp['loss'] / grad_accum
             # A single non-finite loss poisons every weight (and the EMA) while
             # the loop happily runs to completion and writes only last.pt.
             if not torch.isfinite(loss):
                 n_skipped += 1
                 print(f'  [WARN] non-finite loss at step {step}, skipping '
-                      f'({n_skipped} total): {resp["logs"]}')
+                      f'({n_skipped} total)')
                 opt.zero_grad(set_to_none=True)
+                micro = 0
                 step += 1
                 if step >= total:
                     stop = True
                     break
                 continue
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
+
+            scaler.scale(loss).backward()
+            micro += 1
+            if micro < grad_accum:
+                continue
+            micro = 0
+
+            scaler.unscale_(opt)
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(),
                                                 float(cfg.get('grad_clip', 1.0)))
             if not torch.isfinite(gn):
@@ -376,7 +445,9 @@ def main(argv=None) -> int:
                     stop = True
                     break
                 continue
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
+            opt.zero_grad(set_to_none=True)
             sched.step()
             ema.update(model)
             step += 1
@@ -387,20 +458,35 @@ def main(argv=None) -> int:
                 stop = True
                 break
 
-        val = evaluate(n_batches=int(cfg.get('val_batches', 0)))
+        do_dtime = dtime_every > 0 and (ep % dtime_every == 0 or ep == epochs - 1)
+        do_eval = (eval_every <= 1 or ep % eval_every == 0
+                   or ep == epochs - 1 or stop)
+        val = evaluate(n_batches=int(cfg.get('val_batches', 0)),
+                       do_dtime=do_dtime) if do_eval else None
         if val:
             print(f'  [val ep {ep}] ' + ' '.join(
                 f'{k}={v:.4f}' for k, v in val.items()
                 if isinstance(v, float) and math.isfinite(v)))
+            if 'dtime' in val:
+                dd = val['dtime']
+                print('    dtime disp: ' + ' '.join(f'{x:.4f}' for x in dd['displacement'])
+                      + f"  monotone={dd['monotone']:.2f}")
             score = val.get('change_corr_roi')
             if score is None or not math.isfinite(score):
                 score = val.get('change_corr_full')
             if score is not None and math.isfinite(score) and score > best:
                 best = score
+                bad_epochs = 0
                 save(dict(model=model.state_dict(), ema=ema.state_dict(),
                           cfg=cfg, val=val, step=step, epoch=ep,
                           val_on='ema', score=score), out_dir / 'best.pt')
                 print(f'  * new best change_corr={score:.4f} -> {out_dir / "best.pt"}')
+            else:
+                bad_epochs += 1
+                if patience > 0 and ep >= min_epochs and bad_epochs >= patience:
+                    print(f'  [early stop] no val improvement for {bad_epochs} epochs '
+                          f'(best={best:.4f})')
+                    stop = True
         if stop:
             break
 

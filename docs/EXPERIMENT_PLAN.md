@@ -34,19 +34,48 @@
 
 ---
 
-## 2. 现在要跑的三个实验（**不含 B/C**）
+## 2. 现在要跑的实验（**不含 B/C**）
 
-### E0 链路验证（5 分钟）
+### 组件链路（已接通并测试）
+
+```
+.npy ─load_split→ LongitudinalPairs ─collate→ ICCFlow.training_step
+                                                 │
+                                                 ├─ EMA
+                                                 └─ evaluate（change_corr / win_rate）
+                                                        │
+checkpoints/<run>/best.pt ──────────────────────────────┘
+        │
+        └─ eval.py → predict → 与 lci / mean / linear 三个基线对比
+                     → summary.json + per_case.csv + Δτ 扫描
+```
+
+**训练策略（`configs/lumiere.yaml` 默认值）**
+
+| 项 | 值 | 理由 |
+|---|---|---|
+| `lr` | 1e-4 | 与 CRONOS 一致；22M 模型 + AdamW 的常规值 |
+| `batch_size` × `grad_accum` | 2 × 2 = **4** | ConvStem 的全分辨率激活是显存大头，用累积换有效 batch |
+| `amp` | **bf16** | 24 GB 卡上 1.5–2× 吞吐；bf16 不需要 GradScaler |
+| `num_epochs` | 150 | 约 400 对 / 4 = 100 步每 epoch → **~15k 步** |
+| `warmup_ratio` | 0.05 | 750 步 |
+| `drop_path` | 0.1 | 小数据 + 弱归纳偏置的主要正则 |
+| `ema_decay` | 0.999 | 约 9k 步后达到设定值，15k 步预算内合理 |
+| `eval_every` | 2 | 每次全 val 验证 ≈ 1 个 epoch 的算力，每 epoch 验证会让训练时间翻倍 |
+| `patience` / `min_epochs` | 30 / 20 | 按"验证次数"计 |
+| 选点 | **`change_corr_roi`** | 不用 val MSE（恒等塌缩下 MSE 更低）|
+
+### E0 链路验证（约 5 分钟）
 
 ```bash
 export DATASET_LOCATION=/home/w/llc/WM_CRONOS/data/lumiere_reg
 cd ~/llc/WM_ICC
-python src/tests/test_pairs.py          # 数据契约
+python src/tests/test_pipeline.py       # 端到端：合成数据→训练→评估→基线
 python src/train.py --config configs/lumiere.yaml --smoke --max-steps 20 \
-  --out checkpoints/e0_smoke            # 合成数据端到端
+  --out checkpoints/e0_smoke
 ```
 
-判据：四套测试 `ALL OK`；smoke 能写出 `best.pt`；日志里 `empty_roi_cases` 不是全部样本。
+判据：`ALL OK`；smoke 能写出 `best.pt`；`empty_roi_cases` 不是全部样本。
 
 ### E1 阶段 1：容量搜索（6 组）
 
@@ -83,6 +112,20 @@ python src/train.py --config configs/lumiere.yaml \
 > ⚠️ hinge 的 `e(dt)` 表在 `roi_only=False`（全卷）口径下生成，与 `disp` 同口径。
 > 这是本仓库默认；如果改成 ROI 口径，`e` 会放大约 `1/肿瘤占比` 倍，hinge 会永远触发。
 
+### E3 测试集评估（E1/E2 的最优配置）
+
+```bash
+python src/eval.py --config configs/lumiere.yaml \
+  --ckpt checkpoints/e1_L6_d384/best.pt --split tst --out eval/tst_L6_d384
+```
+
+输出：模型 + `lci` / `mean` / `linear` 三基线的
+`nrmse(full/ROI)`、`change_corr(full/ROI)`、`win_rate`，以及 Δτ 位移曲线。
+
+> **硬性要求**：相对 LCI 的结论必须同时报 `mean` 和 `linear`。
+> 我们自己的 audit 测到 `mean` 基线的 Δ-Pearson 已有 **0.37**，
+> 所以"ΔP=0.39"这种数字单独看说明不了什么。
+
 ### 判据总表
 
 | 指标 | 恒等预测器的值 | 用作 |
@@ -93,8 +136,6 @@ python src/train.py --config configs/lumiere.yaml \
 | Δτ-response 单调性 | 0 | 检测是否学到变化 |
 
 **参考线**：BioFlow 论文表 2 在 LUMIERE 上报 CRONOS 的 Δ-Pearson = **0.08**、BioFlow = **0.39**。
-但我们的 audit 显示 **"历史均值"基线的 ΔP 已有 0.37** —— 所以 0.39 本身不稀奇，
-评估必须把 `mean` 基线一起报。
 
 ---
 

@@ -401,14 +401,22 @@ class ICCFlow(nn.Module):
 
     # ---------------------------------------------------------------- dtime sweep
     @torch.no_grad()
-    def predict_at(self, batch: dict, target_week: float, n_steps: int | None = None) -> torch.Tensor:
-        """Predict at an arbitrary query time (used by the Delta-t response test)."""
-        b = batch['target'].shape[0]
-        times = batch['times'].clone()
-        times[:, -1] = float(target_week)
-        tmp = dict(batch)
-        tmp['times'] = times
-        return self.predict(tmp, n_steps)
+    def predict_at(self, batch: dict, target_week: float | None = None,
+                   n_steps: int | None = None) -> torch.Tensor:
+        """Predict at an arbitrary query time (used by the Delta-t response test).
+
+        Two call styles are supported, because both are convenient:
+          * ``predict_at(batch)``                 -- use ``batch['times'][:, -1]``
+          * ``predict_at(batch, 70.0)``           -- override the query week
+        The second is sugar for rewriting the last column of ``times``, which is
+        all the sweep does anyway.
+        """
+        if target_week is None:
+            return self.predict(batch, n_steps)
+        b2 = dict(batch)
+        b2['times'] = batch['times'].clone()
+        b2['times'][:, -1] = float(target_week)
+        return self.predict(b2, n_steps)
 
 
 def build_icc_flow(**kwargs) -> ICCFlow:

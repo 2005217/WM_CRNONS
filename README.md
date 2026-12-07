@@ -24,11 +24,12 @@
 ```bash
 pip install -r requirements.txt
 
-# 1) 自测（CPU，不需要数据）—— 四套全过
-python src/tests/test_attention.py    # SDPA vs 手写 等价
-python src/tests/test_icc_flow.py     # 源/损失/采样/σ
+# 1) 自测（CPU，不需要数据）—— 五套全过
+python src/tests/test_pipeline.py     # 端到端：合成数据 → 训练 → 评估 → 基线
 python src/tests/test_pairs.py        # 数据契约（collate / anchor / load_split）
 python src/tests/test_fixes.py        # τ 尺度 / stochastic depth / θ / mask 校验
+python src/tests/test_attention.py    # SDPA vs 手写 等价
+python src/tests/test_icc_flow.py     # 源 / 损失 / 采样 / σ
 
 # 2) 参数量表（对照 CRONOS 的 7.8M）
 python probes/param_table.py
@@ -36,13 +37,29 @@ python probes/param_table.py
 # 3) 合成数据跑通整条链路
 python src/train.py --config configs/lumiere.yaml --smoke --max-steps 20
 
-# 4) 真数据训练
+# 4) 真数据训练（bf16 + 梯度累积 + 早停 + 按 change_corr 选点）
 export DATASET_LOCATION=/path/to/data/lumiere_reg   # 含 trn/val/tst_lumiere.npy
-python src/train.py --config configs/lumiere.yaml
+python src/train.py --config configs/lumiere.yaml --out checkpoints/run
 
-# 5) 超参搜索阶段 1（6 组容量）
+# 5) 测试集评估：模型 vs LCI / mean / linear 三个基线
+python src/eval.py --config configs/lumiere.yaml \
+  --ckpt checkpoints/run/best.pt --split tst --out eval/tst
+
+# 6) 超参搜索阶段 1（6 组容量）
 bash scripts/hpo_stage1.sh 0
 ```
+
+`eval.py` 输出一张对照表：
+
+```
+| method | nrmse(full) | nrmse(ROI) | change_corr(full) | change_corr(ROI) | win_rate |
+| model  | ...         | ...        | ...               | ...              | ...      |
+| lci    | ...         | ...        | 0.0000            | 0.0000           | 0.000    |
+| mean   | ...         | ...        | ...               | ...              | ...      |
+| linear | ...         | ...        | ...               | ...              | ...      |
+```
+
+外加 `Δτ-response`（固定历史只改查询时间）的位移曲线与单调性。
 
 ## 目录
 
@@ -50,11 +67,12 @@ bash scripts/hpo_stage1.sh 0
 configs/            训练配置
 docs/
   DESIGN.md         架构与超参取值理由（每条带出处）
+  EXPERIMENT_PLAN.md 实验阶梯 + 两个暂不实现的设计（B/C）
   HPO_PLAN.md       超参搜索计划
 probes/
   param_table.py    各配置的参数量 / token 数
 scripts/
-  hpo_stage1.sh     阶段 1 容量搜索
+  hpo_stage1.sh     阶段 1 容量搜索（fail-fast）
 src/
   data_loaders/
     lumiere_pairs.py    变长历史 + 真实周数 + all-pairs + e(dt) 表
@@ -64,11 +82,17 @@ src/
       dit3d.py          卷积编码器 + DiT 块 + 卷积解码器
       rope.py           4D 分数 RoPE（时间/D/H/W）
   utils/
+    baselines.py        LCI / mean / linear 三个基线
     metrics.py          change-correlation / win-rate / Δτ-response
     ema.py
-  train.py
+  train.py             训练（bf16 / 梯度累积 / resume / 早停）
+  eval.py              测试集评估 + 基线对照 + Δτ 扫描
   tests/
-    test_icc_flow.py    CPU 自测（16 项）
+    test_pipeline.py   端到端（含 eval.py）
+    test_pairs.py      数据契约
+    test_fixes.py      审计修复回归
+    test_attention.py  SDPA vs 手写
+    test_icc_flow.py   流方法
 ```
 
 ## 关键设计（详见 `docs/DESIGN.md`）

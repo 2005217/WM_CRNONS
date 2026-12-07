@@ -17,6 +17,8 @@ batch_size: 2
 num_workers: 2
 
 # ---------------------------------------------------------------- 1) encoder
+in_shape: [96, 96, 64]   # (D, H, W) per volume; 96x96x64 is the LUMIERE release
+in_ch: 1
 patch: 16                # /16 -> 6x6x4 = 144 tokens per volume
 enc_channels: [32, 64, 128, 256]
 
@@ -50,14 +52,22 @@ seg_aux_w: 0.0
 # ---------------------------------------------------------------- optimisation
 lr: 1.0e-4
 weight_decay: 0.01
-num_epochs: 100
-warmup_ratio: 0.1
+num_epochs: 150
+warmup_ratio: 0.05
 grad_clip: 1.0
 ema_decay: 0.999
 log_interval: 10
+batch_size: 2
+grad_accum: 2            # effective batch 4; ConvStem activations are the memory hog
+amp: true                # bf16 autocast on CUDA (fp32 on CPU / unsupported GPUs)
+amp_dtype: bf16
 val_batches: 0           # 0 = whole val split. 8 silently restricts to ~4 patients
+eval_every: 2            # validating every epoch costs ~1 extra epoch of compute
 n_eval_steps: 20         # Euler steps at validation
 n_infer_steps: 50        # Euler steps at test time
+patience: 30             # early stop after this many *evals* without improvement
+min_epochs: 20
+dtime_every: 10          # run the Delta-tau sweep every N epochs (0 = never)
 
 # ---------------------------------------------------------------- misc
 seed: 0

@@ -1,0 +1,299 @@
+"""Evaluate a trained ICC-WM checkpoint against the identity floor and baselines.
+
+Reports, for the model and for every baseline:
+
+* per-ROI and whole-volume ``nrmse`` (and the anchor's own ``nrmse``),
+* ``change_correlation`` -- the primary metric; an identity predictor scores 0,
+* ``win_rate`` -- fraction of cases strictly beating LCI,
+* ``Delta-tau response`` for the model (fixed history, query time swept forward;
+  the identity predictor is perfectly flat).
+
+Usage
+-----
+    export DATASET_LOCATION=/home/w/llc/WM_CRONOS/data/lumiere_reg
+    python src/eval.py --config configs/lumiere.yaml --ckpt checkpoints/run/best.pt \\
+        --split tst --out eval/tst
+
+Outputs ``summary.json``, ``per_case.csv`` and a printed markdown table.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from data_loaders.lumiere_pairs import (LongitudinalPairs, build_e_table, collate,
+                                        load_split)
+from methods.icc_flow import ICCFlow
+from utils import metrics as M
+from utils.baselines import BASELINES, last_valid_index
+
+
+# --------------------------------------------------------------------- model
+def load_checkpoint(path: str, cfg: dict, device: torch.device, which: str = 'ema'):
+    """Instantiate ``ICCFlow`` from the checkpoint config and load weights.
+
+    ``which='ema'`` restores the EMA shadow (what validation selected on);
+    ``which='model'`` restores the raw training weights.
+    """
+    ck = torch.load(path, map_location='cpu', weights_only=False)
+    ck_cfg = ck.get('cfg', cfg)
+    model = build_model(ck_cfg).to(device)
+    state = ck.get(which) or ck.get('model')
+    if state is None:
+        raise KeyError(f'{path}: no {which!r} and no "model" weights')
+    model.load_state_dict(state)
+    model.eval()
+    return model, ck
+
+
+def build_model(cfg: dict) -> ICCFlow:
+    return ICCFlow(
+        in_shape=tuple(cfg.get('in_shape', (96, 96, 64))),
+        in_ch=int(cfg.get('in_ch', 1)),
+        patch=int(cfg.get('patch', 16)),
+        enc_channels=tuple(cfg.get('enc_channels', (32, 64, 128, 256))),
+        dec_channels=tuple(cfg.get('dec_channels', (128, 64, 32, 16))),
+        depth=int(cfg.get('depth', 6)),
+        width=int(cfg.get('width', 384)),
+        heads=int(cfg.get('heads', 6)),
+        mlp_ratio=float(cfg.get('mlp_ratio', 4.0)),
+        dropout=float(cfg.get('dropout', 0.0)),
+        drop_path=float(cfg.get('drop_path', 0.0)),
+        dt0=float(cfg.get('dt0_weeks', 4.0)),
+        sigma_max=float(cfg.get('sigma_max', 0.0)),
+        sigma_schedule=str(cfg.get('sigma_schedule', 'i2sb')),
+        source_mode=str(cfg.get('source_mode', 'weighted')),
+        source_sigma_b=float(cfg.get('source_sigma_b', 0.5)),
+        train_source_noise=float(cfg.get('source_noise', 0.0)),
+        source_aug_prob=float(cfg.get('source_aug_prob', 0.0)),
+        hinge_w=float(cfg.get('identity_hinge_w', 0.0)),
+        seg_w=float(cfg.get('seg_aux_w', 0.0)),
+        n_infer_steps=int(cfg.get('n_infer_steps', 50)),
+    )
+
+
+# ---------------------------------------------------------------- evaluation
+@torch.no_grad()
+def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
+             n_steps: int, baselines: tuple[str, ...] = tuple(BASELINES)):
+    """Return ``(summary, per_case_rows)``."""
+    keys = None
+    acc: dict[str, list] = {}
+    rows: list[dict] = []
+    n_cases = 0
+    n_empty_roi = 0
+
+    for batch in loader:
+        batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
+        hist = batch['history']
+        times = batch['times']
+        mask = batch['vol_mask']
+        gt = batch['target']
+        seg = batch['seg']
+        b, v = hist.shape[:2]
+
+        ar = torch.arange(b, device=device)
+        anchor = hist[ar, last_valid_index(mask[:, :v])]
+        t_last = times[ar, last_valid_index(mask[:, :v])]
+        dt = (times[:, -1] - t_last)
+
+        preds = {'model': model.predict(batch, n_steps=n_steps)}
+        for name in baselines:
+            preds[name] = BASELINES[name](hist, times, mask)
+
+        roi = seg > 0
+        has_roi = roi.reshape(b, -1).any(1)
+        n_cases += b
+        n_empty_roi += int((~has_roi).sum().item())
+        n_roi = int(has_roi.sum().item())
+
+        for name, pred in preds.items():
+            full = M.summarise(pred, gt, anchor)
+            roi_m = M.summarise(pred, gt, anchor, mask=roi)
+            if keys is None:
+                keys = list(full)
+            # setdefault for *every* method/batch: the first batch used to
+            # create only the 'model' keys and then KeyError on 'lci'.
+            for kk in keys:
+                acc.setdefault(f'{kk}_{name}_full', []).append((full[kk], b))
+                acc.setdefault(f'{kk}_{name}_roi', []).append((roi_m[kk], n_roi))
+
+        # per-case rows (model + each baseline)
+        for i in range(b):
+            row = {
+                'patient': int(batch['patient'][i]),
+                'target_week': int(batch['target_week'][i]),
+                'last_week': int(t_last[i].item()),
+                'dt': float(dt[i].item()),
+                'has_roi': int(has_roi[i].item()),
+            }
+            for name, pred in preds.items():
+                mse_full = float(M.mse(pred[i:i + 1], gt[i:i + 1]).item())
+                mse_anc = float(M.mse(anchor[i:i + 1], gt[i:i + 1]).item())
+                cc_full = float(M.change_correlation(pred[i:i + 1], gt[i:i + 1],
+                                                     anchor[i:i + 1]).item())
+                row[f'{name}_nrmse'] = math.sqrt(max(mse_full, 0.0))
+                row[f'{name}_nrmse_anchor'] = math.sqrt(max(mse_anc, 0.0))
+                row[f'{name}_change_corr'] = cc_full if math.isfinite(cc_full) else float('nan')
+                if has_roi[i]:
+                    mse_roi = float(M.mse(pred[i:i + 1], gt[i:i + 1],
+                                          mask=roi[i:i + 1]).item())
+                    cc_roi = float(M.change_correlation(pred[i:i + 1], gt[i:i + 1],
+                                                        anchor[i:i + 1],
+                                                        mask=roi[i:i + 1]).item())
+                    row[f'{name}_nrmse_roi'] = math.sqrt(max(mse_roi, 0.0))
+                    row[f'{name}_change_corr_roi'] = (cc_roi if math.isfinite(cc_roi)
+                                                      else float('nan'))
+                else:
+                    row[f'{name}_nrmse_roi'] = float('nan')
+                    row[f'{name}_change_corr_roi'] = float('nan')
+            rows.append(row)
+
+    def nanavg(pairs):
+        num, den = 0.0, 0
+        for val, cnt in pairs:
+            if isinstance(val, float) and math.isfinite(val) and cnt > 0:
+                num += val * cnt
+                den += cnt
+        return num / den if den else float('nan')
+
+    summary = {k: nanavg(vv) for k, vv in acc.items()}
+    summary['n_cases'] = float(n_cases)
+    summary['n_empty_roi'] = float(n_empty_roi)
+    return summary, rows
+
+
+@torch.no_grad()
+def delta_t_sweep(model: ICCFlow, loader: DataLoader, device: torch.device,
+                  n_steps: int, horizons: tuple[float, ...] = (4, 13, 26, 52, 104)):
+    """Fixed history, swept query time. A model that learned progression grows."""
+    batch = next(iter(loader))
+    batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
+    hist = batch['history']
+    v = hist.shape[1]
+    ar = torch.arange(hist.shape[0], device=device)
+    last = last_valid_index(batch['vol_mask'][:, :v])
+    anchor = hist[ar, last]
+    t_last = batch['times'][ar, last]
+
+    disp = []
+    for h in horizons:
+        b2 = dict(batch)
+        b2['times'] = batch['times'].clone()
+        b2['times'][:, -1] = t_last + float(h)
+        pred = model.predict(b2, n_steps=n_steps)
+        disp.append(float((pred - anchor).abs().mean().item()))
+    tol = 1e-8
+    mono = sum(1 for a, b in zip(disp, disp[1:]) if b > a + tol) / max(1, len(disp) - 1)
+    return {'horizons': list(horizons), 'displacement': disp, 'monotone': mono}
+
+
+def markdown_table(summary: dict, names: tuple[str, ...]) -> str:
+    head = ('| method | nrmse(full) | nrmse(ROI) | change_corr(full) | '
+            'change_corr(ROI) | win_rate |')
+    sep = '|---|---|---|---|---|---|'
+    lines = [head, sep]
+    for name in names:
+        def g(k):
+            val = summary.get(f'{k}_{name}_full', float('nan'))
+            return 'n/a' if not (isinstance(val, float) and math.isfinite(val)) else f'{val:.4f}'
+        def gr(k):
+            val = summary.get(f'{k}_{name}_roi', float('nan'))
+            return 'n/a' if not (isinstance(val, float) and math.isfinite(val)) else f'{val:.4f}'
+        wr = summary.get(f'win_rate_{name}_full', float('nan'))
+        wr_s = 'n/a' if not (isinstance(wr, float) and math.isfinite(wr)) else f'{wr:.3f}'
+        lines.append(f'| {name} | {g("nrmse")} | {gr("nrmse")} | '
+                     f'{g("change_corr")} | {gr("change_corr")} | {wr_s} |')
+    return '\n'.join(lines)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--config', required=True)
+    ap.add_argument('--ckpt', default=None,
+                    help='checkpoint .pt; default = <save_dir>/best.pt')
+    ap.add_argument('--split', default='tst', choices=['trn', 'val', 'tst'])
+    ap.add_argument('--which', default='ema', choices=['ema', 'model'])
+    ap.add_argument('--out', default=None)
+    ap.add_argument('--batch-size', type=int, default=None)
+    ap.add_argument('--n-steps', type=int, default=None)
+    ap.add_argument('--limit-batches', type=int, default=0,
+                    help='0 = all (default). Useful for a quick sanity run.')
+    args = ap.parse_args(argv)
+
+    import yaml
+    cfg = yaml.safe_load(open(args.config, encoding='utf-8'))
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    ckpt = args.ckpt or str(Path(cfg.get('save_dir', 'checkpoints/lumiere_icc')) / 'best.pt')
+    model, ck = load_checkpoint(ckpt, cfg, device, which=args.which)
+    print(f'checkpoint : {ckpt}  (step={ck.get("step")}, '
+          f'val={ck.get("val", {}).get("change_corr_roi")})')
+    print(f'weights    : {args.which}   device: {device}')
+
+    root = Path(os.environ.get('DATASET_LOCATION', cfg.get('dataset_location', 'data')))
+    pats = load_split(root / f'{args.split}_lumiere.npy')
+    e_table = build_e_table(pats, bucket_weeks=float(cfg.get('bucket_weeks', 8.0)),
+                            max_k=cfg.get('max_k', 6))
+    ds = LongitudinalPairs(pats, protocol=str(cfg.get('protocol', 'all')),
+                           max_k=cfg.get('max_k', 6), e_table=e_table,
+                           bucket_weeks=float(cfg.get('bucket_weeks', 8.0)))
+    if len(ds) == 0:
+        raise SystemExit(f'{args.split} split produced no pairs')
+    bs = int(args.batch_size or cfg.get('batch_size', 2))
+    dl = DataLoader(ds, batch_size=bs, shuffle=False, collate_fn=collate, num_workers=0)
+    print(f'split      : {args.split}  patients={len(pats)}  pairs={len(ds)}  bs={bs}')
+
+    n_steps = int(args.n_steps or cfg.get('n_infer_steps', 50))
+    baselines = tuple(BASELINES)
+    if args.limit_batches:
+        # cheap smoke path: wrap the loader
+        def _iter():
+            for i, batch in enumerate(dl):
+                if i >= args.limit_batches:
+                    break
+                yield batch
+        dl_eval = _iter()
+    else:
+        dl_eval = dl
+
+    summary, rows = evaluate(model, dl_eval, device, n_steps, baselines)
+    dt = delta_t_sweep(model, dl, device, n_steps)
+
+    names = ('model',) + baselines
+    out_dir = Path(args.out or f'eval/{args.split}')
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with open(out_dir / 'summary.json', 'w', encoding='utf-8') as f:
+        json.dump({'checkpoint': ckpt, 'which': args.which, 'split': args.split,
+                   'n_steps': n_steps, 'summary': summary, 'dtime': dt},
+                  f, ensure_ascii=False, indent=2)
+    if rows:
+        with open(out_dir / 'per_case.csv', 'w', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+
+    print()
+    print(markdown_table(summary, names))
+    print()
+    print(f'empty-ROI cases: {int(summary["n_empty_roi"])}/{int(summary["n_cases"])}')
+    print('Delta-tau response (model):')
+    print(f'  horizons    : {dt["horizons"]}')
+    print(f'  displacement: ' + ' '.join(f'{d:.4f}' for d in dt['displacement']))
+    print(f'  monotone    : {dt["monotone"]:.3f}')
+    print(f'\n-> {out_dir / "summary.json"}')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
