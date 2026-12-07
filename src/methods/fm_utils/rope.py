@@ -101,8 +101,11 @@ def apply_rope_4d(
 
     freqs = rope_frequencies(chunk, theta=theta, dtype=torch.float32).to(pos_b.device)  # (chunk/2,)
     angles = pos_b.unsqueeze(-1) * freqs.view(1, 1, 1, -1)   # (B, N, A, chunk/2)
-    cos = angles.cos()
-    sin = angles.sin()
+    # Keep the rotation in the q/k dtype: under bf16 autocast q/k are bf16, and
+    # returning fp32 from here makes SDPA raise "Expected query, key, and value
+    # to have the same dtype".
+    cos = angles.cos().to(q.dtype)
+    sin = angles.sin().to(q.dtype)
 
     out_q, out_k = [], []
     for a in range(n_axes):

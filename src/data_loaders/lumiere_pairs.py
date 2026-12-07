@@ -38,11 +38,31 @@ from torch.utils.data import Dataset
 
 # --------------------------------------------------------------------- loading
 def load_split(path: str | Path) -> list[dict]:
+    """Read one split file and return the patient list.
+
+    WM_CRONOS writes these with ``np.save(..., allow_pickle=True)`` (see
+    ``src/data_loaders/lumiere_prepare.py:82`` and both ``tools/*_to_npy.py``),
+    i.e. they are **npy files whose payload is a pickled object**, not raw
+    pickle streams.  ``np.load`` returns a 0-d object array for a pickled
+    object, so ``[()]`` / ``list(...)`` is the way in.  Raw pickle is kept as a
+    fallback so hand-made fixtures still load.
+    """
+    path = Path(path)
     with open(path, 'rb') as f:
-        patients = pickle.load(f)
-    if not isinstance(patients, list):
-        raise TypeError(f'{path}: expected a pickled list, got {type(patients)}')
-    return patients
+        magic = f.read(6)
+
+    if magic.startswith(b'\x93NUMPY'):
+        arr = np.load(path, allow_pickle=True)
+        obj = arr[()] if arr.ndim == 0 else list(arr)
+    else:
+        with open(path, 'rb') as f:
+            obj = pickle.load(f)
+
+    if isinstance(obj, np.ndarray):
+        obj = list(obj)
+    if not isinstance(obj, list):
+        raise TypeError(f'{path}: expected a list of patients, got {type(obj)}')
+    return obj
 
 
 def patient_visits(patient: dict) -> list[tuple[int, np.ndarray, np.ndarray]]:
@@ -61,7 +81,7 @@ def build_e_table(
     bucket_weeks: float = 8.0,
     max_k: int | None = None,
     quantile: float = 0.5,
-    roi_only: bool = True,
+    roi_only: bool = False,
 ) -> dict[int, float]:
     """Median observed displacement magnitude per time-horizon bucket.
 
@@ -69,6 +89,12 @@ def build_e_table(
     a horizon-dependent lower bound on how much the follow-up *should* differ
     from the nearest observation.  It is estimated from the training split
     only, in the same normalised intensity space the network sees.
+
+    ``roi_only`` must match the space the hinge measures on
+    (``ICCFlow.training_step`` uses a whole-volume mean over ``x1_hat``), so it
+    defaults to **False**.  Mixing the two (ROI median here, whole-volume there)
+    inflates ``e`` by roughly ``1 / tumour_fraction`` -- 30-100x on LUMIERE --
+    and makes the hinge fire on every sample regardless of the prediction.
     """
     buckets: dict[int, list[float]] = {}
     for p in patients:
@@ -203,9 +229,19 @@ def collate(batch: Sequence[dict]) -> dict:
         vi = int(s['history'].shape[0])
         history[i, :vi] = s['history']
         times[i, :vi] = s['times'][:vi]
-        times[i, vi:] = s['times'][-1]        # placeholder for padded slots
+        # Padded slots carry a placeholder time; they are masked out downstream,
+        # so the value only has to be finite.  Using the query time is harmless
+        # *provided* vol_mask marks them invalid (see below).
+        times[i, vi:] = s['times'][-1]
         vol_mask[i, :vi] = True
-        vol_mask[i, vi] = True                # the state slot is always real
+        # The state volume is ALWAYS the last slot of the fixed-width layout
+        # (history is right-padded to v, then the state volume is appended as
+        # block v -- see ICC3DDiT.forward).  Marking slot ``vi`` instead used to
+        # mark a zero-filled pad volume as real AND mask the state volume out of
+        # attention; when the batch had mixed history lengths that made the
+        # weighted source collapse onto the zero volume (dt=0 => max weight) and
+        # turned the task into "generate an image from nothing".
+        vol_mask[i, v] = True
     return {
         'history': history,
         'times': times,

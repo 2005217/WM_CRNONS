@@ -70,6 +70,19 @@ from .fm_utils.dit3d import ICC3DDiT
 
 
 # --------------------------------------------------------------------- source
+def last_valid_index(valid: torch.Tensor) -> torch.Tensor:
+    """Index of the last real slot per row; works for left- or right-padding.
+
+    ``sum(mask) - 1`` is only correct when ``valid`` is left-packed (True...True
+    False...False), which is what ``collate`` produces -- but test fixtures and
+    any future loader may pad on the left.  Taking the max valid index is
+    padding-agnostic and costs the same.
+    """
+    b, v = valid.shape
+    idx = torch.arange(v, device=valid.device).expand(b, v)
+    return torch.where(valid, idx, torch.full_like(idx, -1)).max(dim=1).values.clamp_min(0)
+
+
 def build_source(
     history: torch.Tensor,
     times: torch.Tensor,
@@ -113,9 +126,12 @@ def build_source(
         return torch.randn_like(history[:, 0])
 
     if mode == 'last':
-        # index of the last real history slot per row (padding is on the right)
-        rev = valid.flip(1).float().cumsum(1).argmax(1)
-        last = v - 1 - rev
+        # The most recent real history scan.  ``last_valid_index`` is
+        # padding-agnostic (works for left- and right-padded masks); the old
+        # ``v - 1 - flip().cumsum().argmax()`` expression returned the *oldest*
+        # real scan and silently turned the "identity baseline" arm into an
+        # "oldest-scan baseline".
+        last = last_valid_index(valid)
         return history[torch.arange(b, device=history.device), last]
 
     if mode == 'mean':
@@ -145,8 +161,8 @@ def last_observed(history: torch.Tensor, vol_mask: torch.Tensor) -> torch.Tensor
     floor and the identity-hinge displacement are measured against it.
     """
     b, v = history.shape[:2]
-    valid = vol_mask[:, :v]
-    last_idx = (valid.sum(1) - 1).clamp_min(0)
+    valid = vol_mask[:, :v].bool()
+    last_idx = last_valid_index(valid)
     return history[torch.arange(b, device=history.device), last_idx]
 
 

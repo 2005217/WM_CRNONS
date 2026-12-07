@@ -95,11 +95,17 @@
 | 指标 | 方向 | 说明 |
 |---|---|---|
 | **`change_corr_roi`** | ↑ | **主判据**。恒等预测器 = 0 |
-| `win_rate` | ↑ | 赢过 LCI 的样本比例 |
+| `win_rate` | ↑ | 严格 beats-floor 口径，恒等预测器 = 0 |
 | `nrmse_roi` vs `nrmse_anchor_roi` | ↓ | 只作对照，**不作选择依据** |
-| `Δτ-response` 单调性 | →1 | 固定历史只改 query 时间 |
+| `Δτ-response` 单调性 | →1 | 固定历史只改 query 时间；恒等预测器 = 0 |
 
-**过拟合信号**：`change_corr` 在验证集上先升后降，或训练/验证差距 > 0.15。
+**验证必须用整个 val split**（`val_batches: 0`）。
+`val_batches=8` 时，因为 val loader 按病人排序且不 shuffle，2×8=16 个 pair
+实际只来自约 4 个病人，主判据的有效独立样本 ≈ 病人数，再叠加"取最好 epoch"
+就等于在噪声里挑尖峰。
+
+**选点还要求 `change_corr` 有限**：全 val 都没有 ROI（或修复后全是 NaN）时
+不会写 `best.pt`，进程以非零码退出并明确报错。
 
 ---
 

@@ -37,11 +37,22 @@ def _as_flat(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
 
 
 def mse(pred: torch.Tensor, gt: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    """Per-case MSE.  Cases with an empty mask return NaN, not 0.
+
+    Returning 0 (the old behaviour of ``den.clamp_min(1)``) made an empty ROI
+    look like a *perfect* prediction and silently pulled every masked average
+    towards zero -- on LUMIERE that happens whenever a follow-up scan has no
+    tumour/edema label left (complete response), so it was a live failure mode,
+    not a corner case.
+    """
     d = (pred - gt) ** 2
     if mask is None:
         return d.reshape(d.shape[0], -1).mean(1)
     m = mask.reshape(mask.shape[0], -1).bool()
-    return (d.reshape(d.shape[0], -1) * m).sum(1) / m.sum(1).clamp_min(1)
+    num = (d.reshape(d.shape[0], -1) * m).sum(1)
+    den = m.sum(1)
+    out = num / den.clamp_min(1)
+    return torch.where(den > 0, out, torch.full_like(out, float('nan')))
 
 
 def nrmse(pred: torch.Tensor, gt: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
@@ -56,16 +67,23 @@ def change_correlation(
     mask: torch.Tensor | None = None,
     eps: float = 1e-8,
 ) -> torch.Tensor:
-    """Per-case Pearson r between predicted and true *change*. Identity -> 0."""
+    """Per-case Pearson r between predicted and true *change*. Identity -> 0.
+
+    Degenerate cases:
+    * empty mask        -> NaN (excluded from averages; see ``nanmean``)
+    * constant change   -> 0  (this is what makes the identity predictor score
+                          exactly 0, which is the whole point of the metric)
+    """
     p = (pred - anchor).reshape(pred.shape[0], -1)
     t = (gt - anchor).reshape(gt.shape[0], -1)
+    nan = p.new_full((p.shape[0],), float('nan'))
     if mask is not None:
         m = mask.reshape(mask.shape[0], -1).bool()
         out = []
         for i in range(p.shape[0]):
             pi, ti = p[i][m[i]], t[i][m[i]]
             if pi.numel() < 2:
-                out.append(p.new_zeros(()))
+                out.append(nan[i])
                 continue
             pc = pi - pi.mean()
             tc = ti - ti.mean()
@@ -76,13 +94,27 @@ def change_correlation(
     return (pc * tc).sum(1) / (pc.norm(dim=1) * tc.norm(dim=1) + eps)
 
 
+def nanmean(x: torch.Tensor) -> float:
+    """Average that skips NaN/inf cases (empty ROIs, degenerate correlations)."""
+    x = x.float()
+    ok = torch.isfinite(x)
+    if not ok.any():
+        return float('nan')
+    return float(x[ok].mean())
+
+
 def win_rate(
     pred: torch.Tensor,
     gt: torch.Tensor,
     anchor: torch.Tensor,
     mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Fraction of cases beating the identity floor (copy the anchor)."""
+    """Fraction of cases that **strictly beat** the identity floor.
+
+    Strict ``<`` on purpose: the identity predictor then scores exactly 0,
+    which is the interpretable "never improves on itself" value.  Ties count as
+    losses.  See ``docs/DESIGN.md`` for why this differs from a coin-flip 0.5.
+    """
     return (mse(pred, gt, mask) < mse(anchor, gt, mask)).float().mean()
 
 
@@ -93,12 +125,12 @@ def summarise(
     mask: torch.Tensor | None = None,
 ) -> dict:
     return {
-        'nrmse': nrmse(pred, gt, mask).mean().item(),
-        'nrmse_anchor': nrmse(anchor, gt, mask).mean().item(),
-        'mse': mse(pred, gt, mask).mean().item(),
-        'mse_anchor': mse(anchor, gt, mask).mean().item(),
-        'change_corr': change_correlation(pred, gt, anchor, mask).mean().item(),
-        'win_rate': win_rate(pred, gt, anchor, mask).item(),
+        'nrmse': nanmean(nrmse(pred, gt, mask)),
+        'nrmse_anchor': nanmean(nrmse(anchor, gt, mask)),
+        'mse': nanmean(mse(pred, gt, mask)),
+        'mse_anchor': nanmean(mse(anchor, gt, mask)),
+        'change_corr': nanmean(change_correlation(pred, gt, anchor, mask)),
+        'win_rate': float(win_rate(pred, gt, anchor, mask).item()),
     }
 
 
@@ -123,9 +155,6 @@ def delta_t_response(
     valid = batch['vol_mask'][:, :v]
     last_idx = (valid.sum(1) - 1).clamp_min(0)
     anchor = hist[torch.arange(hist.shape[0], device=hist.device), last_idx]
-    if anchor.shape[1] != hist.shape[2]:
-        # history is (B,V,C,D,H,W) -> anchor (B,C,D,H,W)
-        pass
     last_week = batch['last_week'].to(hist.dtype)
 
     disp = []
@@ -136,5 +165,9 @@ def delta_t_response(
         out = predict_at(b2)
         disp.append((out - anchor).abs().mean().item())
 
-    inc = sum(1 for a, b in zip(disp, disp[1:]) if b >= a) / max(1, len(disp) - 1)
+    # Strict increase with tolerance: a flat curve (identity predictor) must NOT
+    # score 1.0.  The old ``b >= a`` counted ties as monotone, so a model that
+    # never moves got a perfect monotonicity score.
+    tol = 1e-8
+    inc = sum(1 for a, b in zip(disp, disp[1:]) if b > a + tol) / max(1, len(disp) - 1)
     return {'monotone': inc, 'displacement': disp, 'horizons': list(horizons)}

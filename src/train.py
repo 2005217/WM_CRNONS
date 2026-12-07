@@ -37,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from data_loaders.lumiere_pairs import (LongitudinalPairs, build_e_table, collate,
                                         load_split)
-from methods.icc_flow import ICCFlow
+from methods.icc_flow import ICCFlow, last_valid_index
 from utils.ema import EMA
 from utils import metrics as M
 
@@ -100,10 +100,29 @@ def synthetic_patients(n_patients: int = 8, shape=(96, 96, 64), max_visits: int 
 
 # ------------------------------------------------------------------- train loop
 def parse_overrides(cfg: dict, spec: str | None) -> dict:
-    """Apply ``--override k=v,k=v`` using the type already present in the config."""
+    """Apply ``--override k=v,k=v`` using the type already present in the config.
+
+    Bracket-aware: ``enc_channels=[32;64]`` (note ``;`` inside a list) and a
+    plain ``depth=6,width=384`` both work.  Commas inside ``[...]`` do **not**
+    split the override, which the previous naive ``spec.split(',')`` got wrong.
+    """
     if not spec:
         return cfg
-    for item in spec.split(','):
+
+    items, depth, cur = [], 0, []
+    for ch in spec:
+        if ch == '[':
+            depth += 1
+        elif ch == ']':
+            depth -= 1
+        if ch == ',' and depth == 0:
+            items.append(''.join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    items.append(''.join(cur))
+
+    for item in items:
         item = item.strip()
         if not item:
             continue
@@ -117,11 +136,16 @@ def parse_overrides(cfg: dict, spec: str | None) -> dict:
         if isinstance(ref, bool):
             cfg[k] = v.lower() in ('1', 'true', 'yes', 'on')
         elif isinstance(ref, int):
-            cfg[k] = int(float(v))
+            cfg[k] = int(round(float(v)))
         elif isinstance(ref, float):
             cfg[k] = float(v)
         elif isinstance(ref, (list, tuple)):
-            cfg[k] = [type(ref[0])(x) if ref else x for x in v.strip('[]').split(';')]
+            body = v.strip().strip('[]()')
+            parts = [p for p in body.replace(',', ';').split(';') if p.strip()]
+            if not parts:
+                raise ValueError(f'override {k!r}: empty list')
+            elem = type(ref[0]) if ref else float
+            cfg[k] = [elem(p) for p in parts]
         else:
             cfg[k] = v
     return cfg
@@ -163,6 +187,15 @@ def main(argv=None) -> int:
     ds_trn = LongitudinalPairs(trn, hflip=True, **common)
     ds_val = LongitudinalPairs(val, **common)
     print(f'pairs: train={len(ds_trn)}  val={len(ds_val)}  e_table={dict(list(e_table.items())[:6])}')
+    if len(ds_trn) == 0:
+        raise SystemExit(
+            'no training pairs: check protocol / max_k / min_history and that '
+            f'{root} contains at least one patient with >= 2 visits'
+        )
+    if len(ds_val) == 0:
+        print('[WARN] no validation pairs -- model selection is disabled')
+    if not e_table:
+        print('[WARN] e(dt) table is empty -- identity hinge will be inert')
 
     bs = int(cfg.get('batch_size', 2))
     dl_trn = DataLoader(ds_trn, batch_size=bs, shuffle=True, collate_fn=collate,
@@ -181,7 +214,11 @@ def main(argv=None) -> int:
     epochs = int(cfg.get('num_epochs', 100))
     steps_per_epoch = max(1, len(dl_trn))
     total = steps_per_epoch * epochs
-    if args.max_steps:
+    # ``is not None`` rather than truthiness: ``--max-steps 0`` used to be falsy
+    # and silently ran the full schedule.
+    if args.max_steps is not None:
+        if args.max_steps < 1:
+            raise SystemExit(f'--max-steps must be >= 1, got {args.max_steps}')
         total = min(total, args.max_steps)
     warmup = int(float(cfg.get('warmup_ratio', 0.1)) * total)
 
@@ -194,56 +231,126 @@ def main(argv=None) -> int:
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
 
     # --------------------------------------------------------------- helpers
+    def save(payload: dict, path: Path, keep_optim: bool = False) -> None:
+        """Atomic checkpoint write (never leave a truncated .pt behind)."""
+        if keep_optim:
+            payload = dict(payload, optimizer=opt.state_dict(),
+                           scheduler=sched.state_dict(),
+                           ema_n_updates=ema.n_updates,
+                           rng=torch.get_rng_state(),
+                           cuda_rng=(torch.cuda.get_rng_state_all()
+                                     if torch.cuda.is_available() else None))
+        tmp = path.with_suffix(path.suffix + '.tmp')
+        torch.save(payload, tmp)
+        os.replace(tmp, path)
+
+    def _nanavg(pairs):
+        """Average of (value, count) pairs, skipping NaN/inf, weighted by count."""
+        num, den = 0.0, 0
+        for v, c in pairs:
+            if isinstance(v, float) and math.isfinite(v) and c > 0:
+                num += v * c
+                den += c
+        return num / den if den else float('nan')
+
     @torch.no_grad()
     def evaluate(n_batches: int | None = None, do_dtime: bool = False) -> dict:
+        """Validation over ``dl_val``.
+
+        Aggregation is **NaN-aware and sample-count weighted**: an empty-ROI
+        case yields NaN (see ``utils.metrics``) and must be skipped rather than
+        poisoning the average, and a short trailing batch must not get the same
+        weight as a full one.
+        """
         ema.shadow.eval()
-        acc = {'full': [], 'roi': []}
-        win = []
+        keys = None
+        acc = {}
+        empty_roi = 0
+        n_cases = 0
         for bi, batch in enumerate(dl_val):
             if n_batches and bi >= n_batches:
                 break
             batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
             pred = ema.shadow.predict(batch, n_steps=int(cfg.get('n_eval_steps', 20)))
-            hist = batch['history']
-            v = hist.shape[1]
-            last_idx = (batch['vol_mask'][:, :v].sum(1) - 1).clamp_min(0)
-            anchor = hist[torch.arange(hist.shape[0], device=device), last_idx]
             gt = batch['target']
-            seg = batch['seg']
-            roi = seg > 0
-            acc['full'].append(M.summarise(pred, gt, anchor))
-            acc['roi'].append(M.summarise(pred, gt, anchor, mask=roi))
-            win.append(M.win_rate(pred, gt, anchor).item())
-        if not acc['full']:
+            anchor = _anchor(batch)
+            n = gt.shape[0]
+            roi = batch['seg'] > 0
+            has_roi = roi.reshape(n, -1).any(1)
+            empty_roi += int((~has_roi).sum().item())
+            n_cases += n
+
+            full = M.summarise(pred, gt, anchor)
+            roi_masked = M.summarise(pred, gt, anchor, mask=roi)
+            if keys is None:
+                keys = list(full)
+                for kk in keys:
+                    acc[f'{kk}_full'] = []
+                    acc[f'{kk}_roi'] = []
+            for kk in keys:
+                acc[f'{kk}_full'].append((full[kk], n))
+                acc[f'{kk}_roi'].append((roi_masked[kk], int(has_roi.sum())))
+
+        if keys is None:
             return {}
-        out = {}
-        for k in ('full', 'roi'):
-            for key in acc[k][0]:
-                out[f'{key}_{k}'] = sum(d[key] for d in acc[k]) / len(acc[k])
-        out['win_rate'] = sum(win) / max(1, len(win))
+        out = {k: _nanavg(v) for k, v in acc.items()}
+        out['n_val_cases'] = float(n_cases)
+        out['empty_roi_cases'] = float(empty_roi)
         if do_dtime:
             batch = next(iter(dl_val))
             batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
-            # ICCFlow.predict(batch) integrates using batch['times'], so the
-            # sweep only has to rewrite the last column.
-            out['dtime'] = M.delta_t_response(
-                lambda b: ema.shadow.predict(b, n_steps=20), batch)
+            # ICCFlow.predict integrates using batch['times'], so the sweep only
+            # has to rewrite the last column (see metrics.delta_t_response).
+            out['dtime'] = M.delta_t_response(lambda b: ema.shadow.predict(b, n_steps=20), batch)
         return out
+
+    def _anchor(batch):
+        """Last real history scan per sample -- the identity floor / hinge anchor."""
+        hist = batch['history']
+        v = hist.shape[1]
+        if torch.is_tensor(batch.get('vol_mask')):
+            idx = last_valid_index(batch['vol_mask'][:, :v])
+        else:
+            idx = torch.full((hist.shape[0],), v - 1, dtype=torch.long, device=hist.device)
+        return hist[torch.arange(hist.shape[0], device=hist.device), idx]
 
     # ------------------------------------------------------------------ train
     step = 0
     best = -1e9
     t0 = time.time()
     stop = False
+    n_skipped = 0
     for ep in range(epochs):
         model.train()
         for batch in dl_trn:
             batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
             resp = model.training_step(batch)
             loss = resp['loss']
+            # A single non-finite loss poisons every weight (and the EMA) while
+            # the loop happily runs to completion and writes only last.pt.
+            if not torch.isfinite(loss):
+                n_skipped += 1
+                print(f'  [WARN] non-finite loss at step {step}, skipping '
+                      f'({n_skipped} total): {resp["logs"]}')
+                opt.zero_grad(set_to_none=True)
+                step += 1
+                if step >= total:
+                    stop = True
+                    break
+                continue
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.get('grad_clip', 1.0)))
+            gn = torch.nn.utils.clip_grad_norm_(model.parameters(),
+                                                float(cfg.get('grad_clip', 1.0)))
+            if not torch.isfinite(gn):
+                n_skipped += 1
+                print(f'  [WARN] non-finite grad norm at step {step}, skipping')
+                opt.zero_grad(set_to_none=True)
+                step += 1
+                if step >= total:
+                    stop = True
+                    break
+                continue
             opt.step()
             sched.step()
             ema.update(model)
@@ -255,23 +362,31 @@ def main(argv=None) -> int:
                 stop = True
                 break
 
-        val = evaluate(n_batches=int(cfg.get('val_batches', 8)))
+        val = evaluate(n_batches=int(cfg.get('val_batches', 0)))
         if val:
             print(f'  [val ep {ep}] ' + ' '.join(
-                f'{k}={v:.4f}' for k, v in val.items() if isinstance(v, float)))
-            score = val.get('change_corr_roi', val.get('change_corr_full', 0.0))
-            if score > best:
+                f'{k}={v:.4f}' for k, v in val.items()
+                if isinstance(v, float) and math.isfinite(v)))
+            score = val.get('change_corr_roi')
+            if score is None or not math.isfinite(score):
+                score = val.get('change_corr_full')
+            if score is not None and math.isfinite(score) and score > best:
                 best = score
-                torch.save({'model': model.state_dict(), 'ema': ema.state_dict(),
-                            'cfg': cfg, 'val': val, 'step': step},
-                           out_dir / 'best.pt')
+                save(dict(model=model.state_dict(), ema=ema.state_dict(),
+                          cfg=cfg, val=val, step=step, epoch=ep,
+                          val_on='ema', score=score), out_dir / 'best.pt')
                 print(f'  * new best change_corr={score:.4f} -> {out_dir / "best.pt"}')
         if stop:
             break
 
-    torch.save({'model': model.state_dict(), 'ema': ema.state_dict(), 'cfg': cfg,
-                'step': step}, out_dir / 'last.pt')
-    print(f'done in {(time.time() - t0) / 60:.1f} min, best val change_corr={best:.4f}')
+    save(dict(model=model.state_dict(), ema=ema.state_dict(), cfg=cfg,
+              step=step, epoch=ep, best=best, n_skipped=n_skipped), out_dir / 'last.pt')
+    if not math.isfinite(best):
+        print('[ERROR] never produced a finite validation score -- no best.pt written. '
+              'Check the data / loss before trusting anything from this run.')
+        return 1
+    print(f'done in {(time.time() - t0) / 60:.1f} min, best val change_corr={best:.4f}'
+          f' (skipped {n_skipped} non-finite steps)')
     return 0
 
 

@@ -196,7 +196,7 @@ I2SB longitudinal（MICCAI 2026 DGM4MICCAI）Eq.(3)，`σ_max = 1`，两端为�
 | 指标 | 恒等预测器的值 | 说明 |
 |---|---|---|
 | `change_corr`（ROI / 全卷）| **0** | 预测变化 vs 真实变化的 Pearson |
-| `win_rate` | 0.5（按定义）| 赢过 LCI 的样本比例 |
+| `win_rate` | **0**（严格 beats-floor，平局算输）| 赢过 LCI 的样本比例 |
 | `nrmse` vs `nrmse_anchor` | 相等 | 仅作对照，不作选择依据 |
 | `Δτ-response` | 完全平坦 | 固定历史只改 query 时间，位移应单调增 |
 

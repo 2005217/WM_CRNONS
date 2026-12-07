@@ -24,8 +24,11 @@
 ```bash
 pip install -r requirements.txt
 
-# 1) 自测（CPU，不需要数据）
-python src/tests/test_icc_flow.py
+# 1) 自测（CPU，不需要数据）—— 四套全过
+python src/tests/test_attention.py    # SDPA vs 手写 等价
+python src/tests/test_icc_flow.py     # 源/损失/采样/σ
+python src/tests/test_pairs.py        # 数据契约（collate / anchor / load_split）
+python src/tests/test_fixes.py        # τ 尺度 / stochastic depth / θ / mask 校验
 
 # 2) 参数量表（对照 CRONOS 的 7.8M）
 python probes/param_table.py
@@ -81,7 +84,7 @@ src/
 | 指标 | 恒等预测器 | 用途 |
 |---|---|---|
 | `change_corr` | **0** | 主判据 |
-| `win_rate` | 0.5 | 赢过 LCI 的比例 |
+| `win_rate` | 0（严格 beats-floor，平局算输）| 赢过 LCI 的比例 |
 | `nrmse` | 低 | 仅对照 |
 | `Δτ-response` | 平坦 | 检测是否学到变化 |
 

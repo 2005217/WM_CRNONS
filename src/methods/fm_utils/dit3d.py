@@ -48,7 +48,17 @@ def _n_downs(patch: int) -> int:
 
 
 def timestep_embedding(timesteps: torch.Tensor, dim: int, max_period: float = 10000.0):
-    """Sinusoidal embedding; ``timesteps`` may be float."""
+    """Sinusoidal embedding; ``timesteps`` may be float.
+
+    NOTE the caller is responsible for scaling: with flow time ``tau in [0,1]``
+    the raw angles are ~1e-4..1 rad, so the low-frequency half of the embedding
+    is essentially constant and two different tau values look identical.  DiT
+    feeds discrete diffusion steps in ``[0, 1000]``, which is why the sinusoid
+    assumes a large range.  We therefore pass ``tau * time_scale`` (default
+    1000) -- see ``ICC3DDiT.forward``.  Without it 212/384 dims had std < 1e-3
+    and cos(e(0.1), e(0.2)) = 0.9997, i.e. the exact "time is not resolvable"
+    failure this project is meant to fix.
+    """
     half = dim // 2
     freqs = torch.exp(
         -math.log(max_period) * torch.arange(half, dtype=torch.float32, device=timesteps.device) / half
@@ -58,6 +68,26 @@ def timestep_embedding(timesteps: torch.Tensor, dim: int, max_period: float = 10
     if dim % 2:
         emb = torch.cat([emb, torch.zeros_like(emb[:, :1])], dim=-1)
     return emb
+
+
+def stochastic_depth(x: torch.Tensor, p: float, training: bool) -> torch.Tensor:
+    """Per-sample whole-branch skip (stochastic depth), NOT element-wise dropout.
+
+    ``F.dropout`` on the residual branch keeps the branch alive but zeroes a
+    random *fraction of elements*, which never actually drops the branch and has
+    a different (weaker) regularisation effect.  Stochastic depth draws one
+    Bernoulli per sample and either keeps the whole branch (scaled by 1/keep) or
+    skips it entirely.  With patch=16 the token tensor is large, so the
+    difference is measurable: element-wise dropout produced p^2 fraction of
+    zeros and 3 distinct residual values per sample instead of 1.
+    """
+    if p <= 0.0 or not training:
+        return x
+    keep = 1.0 - p
+    shape = (x.shape[0],) + (1,) * (x.dim() - 1)
+    mask = x.new_empty(shape).bernoulli_(keep)
+    return x * mask / keep
+
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -156,7 +186,7 @@ class RoPEAttention(nn.Module):
     IMPLS = ('sdpa', 'manual')
 
     def __init__(self, dim: int, heads: int, dropout: float = 0.0,
-                 attn_impl: str = 'sdpa'):
+                 attn_impl: str = 'sdpa', theta: float = 10000.0):
         super().__init__()
         if dim % heads:
             raise ValueError(f'dim {dim} not divisible by heads {heads}')
@@ -164,6 +194,7 @@ class RoPEAttention(nn.Module):
             raise ValueError(f'attn_impl must be one of {self.IMPLS}, got {attn_impl!r}')
         self.heads = heads
         self.dh = dim // heads
+        self.theta = float(theta)
         self.qkv = nn.Linear(dim, 3 * dim, bias=True)
         self.proj = nn.Linear(dim, dim, bias=True)
         self.dropout = dropout
@@ -174,7 +205,7 @@ class RoPEAttention(nn.Module):
         b, n, c = x.shape
         qkv = self.qkv(x).reshape(b, n, 3, self.heads, self.dh).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
-        q, k = apply_rope_4d(q, k, pos)
+        q, k = apply_rope_4d(q, k, pos, theta=self.theta)
 
         # (B,N) bool -> (B,1,1,N); SDPA/`masked_fill` both read True as "keep".
         # Passing it broadcast instead of expanded is what lets flash skip the
@@ -216,27 +247,24 @@ class DiTBlock(nn.Module):
 
     def __init__(self, dim: int, heads: int, mlp_ratio: float = 4.0,
                  dropout: float = 0.0, drop_path: float = 0.0,
-                 attn_impl: str = 'sdpa'):
+                 attn_impl: str = 'sdpa', theta: float = 10000.0):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
-        self.attn = RoPEAttention(dim, heads, dropout=dropout, attn_impl=attn_impl)
+        self.attn = RoPEAttention(dim, heads, dropout=dropout,
+                                  attn_impl=attn_impl, theta=theta)
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
         self.mlp = Mlp(dim, int(dim * mlp_ratio), dropout=dropout)
         self.adaLN = nn.Sequential(nn.SiLU(), nn.Linear(dim, 6 * dim))
         nn.init.zeros_(self.adaLN[-1].weight)
         nn.init.zeros_(self.adaLN[-1].bias)
-        self.drop_path = drop_path
+        self.drop_path = float(drop_path)
 
     def forward(self, x, cond, pos, key_mask=None):
         s1, sc1, g1, s2, sc2, g2 = self.adaLN(cond).chunk(6, dim=-1)
         h = self.attn(modulate(self.norm1(x), s1, sc1), pos, key_mask)
-        if self.drop_path:
-            h = F.dropout(h, p=self.drop_path, training=self.training)
-        x = x + g1.unsqueeze(1) * h
+        x = x + g1.unsqueeze(1) * stochastic_depth(h, self.drop_path, self.training)
         h = self.mlp(modulate(self.norm2(x), s2, sc2))
-        if self.drop_path:
-            h = F.dropout(h, p=self.drop_path, training=self.training)
-        return x + g2.unsqueeze(1) * h
+        return x + g2.unsqueeze(1) * stochastic_depth(h, self.drop_path, self.training)
 
 
 # ------------------------------------------------------------------- full model
@@ -270,6 +298,7 @@ class ICC3DDiT(nn.Module):
         drop_path: float = 0.0,
         dt0: float = 4.0,
         theta: float = 10000.0,
+        time_scale: float = 1000.0,
         attn_impl: str = 'sdpa',
     ):
         super().__init__()
@@ -289,13 +318,20 @@ class ICC3DDiT(nn.Module):
         self.n_tokens = int(math.prod(self.grid))
         self.dim = int(width)
         self.dt0 = float(dt0)
+        self.time_scale = float(time_scale)
+        if any(s % patch for s in self.in_shape):
+            raise ValueError(
+                f'in_shape {self.in_shape} is not divisible by patch {patch}'
+            )
+        if patch < 2:
+            raise ValueError(f'patch must be >= 2, got {patch}')
 
         self.stem = ConvStem(in_ch, patch, enc_channels, width)
         self.t_embed = nn.Sequential(
             nn.Linear(width, 4 * width), nn.SiLU(), nn.Linear(4 * width, width)
         )
         self.blocks = nn.ModuleList(
-            DiTBlock(width, heads, mlp_ratio, dropout, drop_path, attn_impl)
+            DiTBlock(width, heads, mlp_ratio, dropout, drop_path, attn_impl, theta)
             for _ in range(depth)
         )
         self.norm_out = nn.LayerNorm(width, elementwise_affine=False, eps=1e-6)
@@ -343,11 +379,27 @@ class ICC3DDiT(nn.Module):
         else:
             if vol_mask.shape != (b, v + 1):
                 raise ValueError(f'vol_mask must be {(b, v + 1)}, got {tuple(vol_mask.shape)}')
+            # SDPA reads a *float* attn_mask as an additive bias, not as a
+            # validity mask -- accepting a float here would silently change the
+            # attention instead of masking it.
+            vol_mask = vol_mask.bool()
+            if not bool(vol_mask[:, -1].all()):
+                raise ValueError('vol_mask must mark the state slot (last column) as valid')
             token_mask = vol_mask.unsqueeze(-1).expand(b, v + 1, self.n_tokens)
             token_mask = token_mask.reshape(b, (v + 1) * self.n_tokens)
+            if not bool(token_mask.any(dim=1).all()):
+                raise ValueError('every sample needs at least one valid volume')
 
-        # --- adaLN conditioning from the *flow* time only
-        cond = self.t_embed(timestep_embedding(tau, self.dim))
+        # --- adaLN conditioning from the *flow* time only.
+        # tau is scaled before the sinusoid: raw tau in [0,1] gives angles
+        # ~1e-4..1 rad, so most embedding dims are constant and different tau
+        # values become indistinguishable (see timestep_embedding docstring).
+        # timestep_embedding always returns fp32, so cast to the module dtype
+        # before the first Linear (bf16 models would otherwise raise a dtype
+        # mismatch).
+        temb = timestep_embedding(tau * self.time_scale, self.dim)
+        temb = temb.to(self.t_embed[0].weight.dtype)
+        cond = self.t_embed(temb)
 
         for blk in self.blocks:
             z = blk(z, cond, pos, token_mask)
