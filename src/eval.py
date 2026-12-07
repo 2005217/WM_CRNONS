@@ -176,7 +176,22 @@ def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
 @torch.no_grad()
 def delta_t_sweep(model: ICCFlow, loader: DataLoader, device: torch.device,
                   n_steps: int, horizons: tuple[float, ...] = (4, 13, 26, 52, 104)):
-    """Fixed history, swept query time. A model that learned progression grows."""
+    """Fixed history, swept query time.
+
+    Returns **two** displacement curves, because they answer different questions:
+
+    ``displacement_from_anchor`` -- ``|pred - last_observed|``.  This is what a
+    clinician would ask ("how much did this patient change"), but it mixes the
+    model's own motion with a **source drift**: the BioFlow-style weighted source
+    depends on the query time (its bandwidth is ``sqrt(sigma_b * min|dt|)``), so
+    even a model that outputs zero velocity produces a non-flat curve here.
+
+    ``displacement_from_source`` -- ``|pred - source(h)|``.  This isolates the
+    movement the network actually adds and is the honest "did it learn to move"
+    measure.  A ``v = 0`` model gives exactly 0 at every horizon.
+
+    ``monotone`` is computed on ``displacement_from_source`` for that reason.
+    """
     batch = next(iter(loader))
     batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
     hist = batch['history']
@@ -186,16 +201,25 @@ def delta_t_sweep(model: ICCFlow, loader: DataLoader, device: torch.device,
     anchor = hist[ar, last]
     t_last = batch['times'][ar, last]
 
-    disp = []
+    from_anchor, from_source, src_mag = [], [], []
     for h in horizons:
         b2 = dict(batch)
         b2['times'] = batch['times'].clone()
         b2['times'][:, -1] = t_last + float(h)
+        src = model._source(b2['history'], b2['times'], b2['vol_mask'])
         pred = model.predict(b2, n_steps=n_steps)
-        disp.append(float((pred - anchor).abs().mean().item()))
+        from_anchor.append(float((pred - anchor).abs().mean().item()))
+        from_source.append(float((pred - src).abs().mean().item()))
+        src_mag.append(float((src - anchor).abs().mean().item()))
+
     tol = 1e-8
-    mono = sum(1 for a, b in zip(disp, disp[1:]) if b > a + tol) / max(1, len(disp) - 1)
-    return {'horizons': list(horizons), 'displacement': disp, 'monotone': mono}
+    mono = sum(1 for a, b in zip(from_source, from_source[1:]) if b > a + tol) \
+        / max(1, len(from_source) - 1)
+    return {'horizons': list(horizons),
+            'displacement_from_anchor': from_anchor,
+            'displacement_from_source': from_source,
+            'source_drift': src_mag,
+            'monotone': mono}
 
 
 def markdown_table(summary: dict, names: tuple[str, ...]) -> str:
@@ -287,10 +311,16 @@ def main(argv=None) -> int:
     print(markdown_table(summary, names))
     print()
     print(f'empty-ROI cases: {int(summary["n_empty_roi"])}/{int(summary["n_cases"])}')
-    print('Delta-tau response (model):')
-    print(f'  horizons    : {dt["horizons"]}')
-    print(f'  displacement: ' + ' '.join(f'{d:.4f}' for d in dt['displacement']))
-    print(f'  monotone    : {dt["monotone"]:.3f}')
+    print('Delta-tau response (model, fixed history, query time swept):')
+    print(f'  horizons            : {dt["horizons"]}')
+    print('  |pred - source(h)|  : '
+          + ' '.join(f'{d:.4f}' for d in dt['displacement_from_source'])
+          + f"   monotone={dt['monotone']:.2f}")
+    print('  |pred - last_obs|   : '
+          + ' '.join(f'{d:.4f}' for d in dt['displacement_from_anchor']))
+    print('  source drift        : '
+          + ' '.join(f'{d:.4f}' for d in dt['source_drift'])
+          + '   <- nonzero even for a v=0 model')
     print(f'\n-> {out_dir / "summary.json"}')
     return 0
 

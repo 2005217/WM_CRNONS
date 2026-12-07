@@ -162,8 +162,11 @@ def main() -> int:
                           for k in keys})
         check('summary 含 model 与三个基线', {'model', 'lci', 'mean', 'linear'} <= set(methods),
               f'{methods}')
-        check('summary 含 Δτ 扫描', 'dtime' in s and len(s['dtime']['displacement']) == 5,
-              f"{s.get('dtime', {}).get('displacement')}")
+        check('summary 含 Δτ 扫描', 'dtime' in s
+              and len(s['dtime']['displacement_from_source']) == 5,
+              f"{s.get('dtime', {}).get('displacement_from_source')}")
+        check('Δτ 扫描同时报告 source drift（区分模型运动与源漂移）',
+              'source_drift' in s['dtime'] and 'displacement_from_anchor' in s['dtime'])
         check('per_case.csv 存在且非空', (ev / 'per_case.csv').exists()
               and (ev / 'per_case.csv').stat().st_size > 100)
         # 恒等基线在 change_corr 上必须 ≈ 0
