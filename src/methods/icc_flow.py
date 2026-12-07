@@ -252,14 +252,34 @@ class ICCFlow(nn.Module):
                    if p.requires_grad or not trainable_only)
 
     def sigma(self, tau: torch.Tensor) -> torch.Tensor:
-        """Noise scale along the path (zero at both endpoints for 'i2sb')."""
+        """Noise scale along the path (zero at both endpoints)."""
         if self.sigma_max <= 0:
             return torch.zeros_like(tau)
         if self.sigma_schedule == 'i2sb':
             return self.sigma_max * torch.sqrt((tau * (1.0 - tau)).clamp_min(0.0))
+        if self.sigma_schedule == 'parabola':
+            # 4*tau*(1-tau): same endpoints/midpoint as the I2SB schedule but
+            # with a **bounded derivative**, which is what lets us regress the
+            # exact velocity (see `dsigma_dtau`).
+            return 4.0 * self.sigma_max * tau * (1.0 - tau)
         if self.sigma_schedule == 'constant':
             return torch.full_like(tau, self.sigma_max)
         raise ValueError(f'unknown sigma_schedule {self.sigma_schedule!r}')
+
+    def dsigma_dtau(self, tau: torch.Tensor) -> torch.Tensor:
+        """d sigma / d tau, or None when the schedule has no usable derivative.
+
+        ``i2sb``'s sqrt(tau(1-tau)) has a vertical tangent at both endpoints
+        (|sigma'| -> inf), so the exact interpolant velocity
+        ``(x1 - x0) + sigma'(tau) * eps`` is numerically unusable there.  In
+        that case we fall back to regressing the displacement ``x1 - x0``, which
+        is exactly what the I2SB paper does.
+        """
+        if self.sigma_max <= 0:
+            return None
+        if self.sigma_schedule == 'parabola':
+            return 4.0 * self.sigma_max * (1.0 - 2.0 * tau)
+        return None
 
     def _source(self, history, times, vol_mask):
         return build_source(history, times, vol_mask,
@@ -280,14 +300,23 @@ class ICCFlow(nn.Module):
 
         x0 = self._source(history, times, vol_mask)
 
-        # BioFlow-style source augmentation: sometimes start from a real scan
+        # BioFlow-style source augmentation: sometimes start from a real scan.
+        # Must draw only among **valid** slots -- a uniform randint over [0,V)
+        # can land on a zero-filled padding slot and turn the source into zeros.
         if self.source_aug_prob > 0:
             use_rand = torch.rand(b, device=dev) < self.source_aug_prob
             if use_rand.any():
                 v = history.shape[1]
-                idx = torch.randint(0, v, (b,), device=dev)
+                valid = vol_mask[:, :v].bool()
+                w = valid.float()
+                # rows with no valid slot keep the fallback index
+                fallback = last_valid_index(valid)
+                safe_w = torch.where(w.sum(1, keepdim=True) > 0, w,
+                                     torch.nn.functional.one_hot(fallback, v).float())
+                idx = torch.multinomial(safe_w, 1).squeeze(1)
                 pick = history[torch.arange(b, device=dev), idx]
-                x0 = torch.where(use_rand.view(b, 1, 1, 1, 1), pick, x0)
+                real = use_rand & (w.sum(1) > 0)
+                x0 = torch.where(real.view(b, 1, 1, 1, 1), pick, x0)
         if self.train_source_noise > 0:
             x0 = x0 + torch.randn_like(x0) * self.train_source_noise
 
@@ -297,7 +326,19 @@ class ICCFlow(nn.Module):
         sig = self.sigma(tau)
         x_tau = (1.0 - tau.view(b, 1, 1, 1, 1)) * x0 + tau.view(b, 1, 1, 1, 1) * x1 \
             + sig.view(b, 1, 1, 1, 1) * eps
-        u = x1 - x0
+
+        # Exact interpolant velocity is d/dtau[(1-t)x0 + t*x1 + sigma(t)*eps]
+        #                     = (x1 - x0) + sigma'(t) * eps.
+        # When sigma has a bounded derivative (parabola schedule) we regress the
+        # exact velocity; when it does not (i2sb's sqrt) we regress the
+        # displacement x1-x0, which is the I2SB paper's own objective and is
+        # consistent with the deterministic ODE used at inference only in the
+        # sigma -> 0 limit.
+        dsig = self.dsigma_dtau(tau)
+        if dsig is None:
+            u = x1 - x0
+        else:
+            u = (x1 - x0) + dsig.view(b, 1, 1, 1, 1) * eps
 
         v = self.forward(x_tau, history, times, tau, vol_mask)
         loss_cfm = F.mse_loss(v, u)

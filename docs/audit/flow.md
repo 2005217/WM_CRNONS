@@ -9,17 +9,18 @@
   - 审计起始状态（git HEAD `83e1e37` 快照）：`...\_audit_head_out.txt`
   - 当前工作区快照（2026-12-07 11:02:48）：`...\_audit_current_out.txt`
 
-> ⚠️ **快照说明（重要）**：本次审计期间，仓库被另一进程（并发修复者）持续修改：
-> `src/methods/icc_flow.py`、`src/data_loaders/lumiere_pairs.py`、`src/utils/metrics.py`、
-> `src/methods/fm_utils/dit3d.py`、`rope.py`、`src/train.py` 在 10:56–11:15 之间反复变更
-> （git HEAD 仍是 `83e1e37`，改动都在工作区、未提交）。
-> 因此本报告分两个口径：
-> 1. **HEAD 口径**（我被指派审计的代码）：用 `git archive HEAD src` 拷到 `_snap_head/` 复跑；
-> 2. **当前工作区快照口径**：`_snap_icc/`（2026-12-07T11:02:48+08:00 拷贝）。
-> `icc_flow.py` 快照 sha256 = `03DA743EC276E265A2DAF2DD9D82B49B7376A993AEA78A13FFA7563B07EA001F`，
-> `test_icc_flow.py` sha256 = `7A267AD52B61CBE8500F2F5DB2BA41CF3F527A62BDCCAE8672973D67A7F49ECA`（测试文件自始未变）。
-> 截至 11:15 这两个文件未再变化，但 `dit3d.py/rope.py/train.py` 仍在变——若最终合入版本不同，请按文末命令复跑。
-> 我发现的问题中有 3 项在审计期间已被并发修复（见 发现 1/2/5），我已用 HEAD vs 快照双口径复验。
+> ⚠️ **快照说明（重要）**：本次审计期间，仓库被并发修复进程持续修改并提交：
+> - 审计开始时 HEAD = `83e1e37`（我用 `git archive HEAD src` 拷到 `_snap_head/` 作为基线）；
+> - 审计过程中修复者提交了 `876ecd6`（三轮审计的 P0/P1 修复，含数据契约/骨干/训练循环）与
+>   `8fd62e9`（删死代码；**本报告 `flow.md` 也是在这个提交里被一并提交的**，随后我又更新了这一版）；
+> - 修复后的当前 HEAD = **`8fd62e9`**。我审计的两个文件在 HEAD 里与我的工作区快照**逐字节相同**：
+>   `icc_flow.py` sha256 = `03DA743EC276E265A2DAF2DD9D82B49B7376A993AEA78A13FFA7563B07EA001F`（374 行 / 16458 B），
+>   `test_icc_flow.py` sha256 = `7A267AD52B61CBE8500F2F5DB2BA41CF3F527A62BDCCAE8672973D67A7F49ECA`（自审计开始未变）。
+>   因此下文“当前快照 = HEAD”的判定对这两个文件成立；`dit3d.py/rope.py/lumiere_pairs.py/train.py/metrics.py`
+>   在审计期间被并发修改，我只在“外围观察”里引用它们，不把它们作为本报告的审计对象。
+>
+> 报告里的“已修复”指修复者在我审计期间/之后合入（主要是 `876ecd6`），我均用 HEAD 基线 vs 修复后快照**双口径复跑复验**。
+> 完整证据日志：`...\_audit_head_out.txt`（HEAD=83e1e37 基线）与 `...\_audit_current_out.txt`（= 8fd62e9 内容）。
 
 ---
 
@@ -42,7 +43,7 @@
 ### 发现 1
 - **严重性**: P0（算错）
 - **位置**: `src/methods/icc_flow.py:329`（HEAD 版 `:313`，`disp = (x1_hat - anchor).abs().mean(dim=(1,2,3,4))`）＋ `src/data_loaders/lumiere_pairs.py::build_e_table`（HEAD 版 `roi_only=True` 默认）
-- **类别**: BUG（量纲/口径错配）——**审计期间已被并发修复，已复验**
+- **类别**: BUG（量纲/口径错配）——**已修复（commit 876ecd6，数据/指标审计轮并发修复；我用双口径复验）**
 - **现象**: hinge 的 `disp` 是**全卷** mean\|Δ\|，而 `e_dt` 来自 `build_e_table` 的**ROI 内**中位 \|ΔI\|；两者相差 `1/肿瘤体积占比`。LUMIERE 肿瘤占全卷约 0.3–3%，所以 `e_dt` 比 `disp` 大 30–300×，hinge 在初始化就以 ~e² 量级远大于 CFM，并且可用“整体加常数偏移”满足（不是学到真实变化）。
 - **原因**: 两侧 mask 口径不同。修复前的代码里 `e_dt` 中位位移只在 `seg>0` 的 ROI 上取平均（`build_e_table` 的 `roi_only=True`），`disp` 却对 96×96×64 全卷取平均；再配合 `hinge_w=0.1`（HPO 阶段 4 第一轮唯一开启的辅助损失），hinge 项在初始化就压过主损失。
 - **验证**（HEAD 口径，`_snap_head`，`python _audit_flow.py 10`；合成“变化只发生在小 ROI”的体积，ROI 占比 0.47%/0.99%/2.06%）：
@@ -61,7 +62,7 @@
 ### 发现 2
 - **严重性**: P1（静默错）
 - **位置**: `src/methods/icc_flow.py:115-119`（HEAD；当前版 `:128-135` 已换实现）
-- **类别**: BUG（索引算错）——**审计期间已被并发修复，已复验**
+- **类别**: BUG（索引算错）——**已修复（commit 876ecd6 F4；我用双口径复验）**
 - **现象**: `build_source(mode='last')` 对“左对齐 + 右 padding”的历史**永远返回 slot 0（最旧的那次扫描）**，而不是最后一次观测。
 - **原因**: `rev = valid.flip(1).float().cumsum(1).argmax(1); last = v - 1 - rev`。`cumsum` 在 flipped 序列里**单调不减**，其最大值是 valid 总数且首次到达于最后一个槽，所以 `argmax` 恒为 `v-1`，`last` 恒为 0。正确写法是 `flip().argmax()`（布尔 argmax 取首个 True）或当前的 `sum(mask)-1`。
 - **验证**（HEAD 口径，`python _audit_flow.py 1`；history 四个 visit 是常量 1/2/3/4）：
@@ -115,7 +116,7 @@
 ### 发现 5
 - **严重性**: P2（健壮性/约定）
 - **位置**: `src/methods/icc_flow.py:140-150`（HEAD；当前 `:156-166` 已改）
-- **类别**: BUG（隐含假设）——**审计期间已被并发修复，已复验**
+- **类别**: BUG（隐含假设）——**已修复（commit 876ecd6 F2/F4，新增 last_valid_index；复验）**
 - **现象**: `last_observed` 用 `(valid.sum(1)-1).clamp_min(0)`，**只在“左对齐、右 padding”时正确**；一旦 padding 在左侧（测试夹具就是这种写法）就会取到错误的“最后观测”。
 - **原因**: 没有断言 padding 约定；`sum-1` 对任意 mask 布局不成立。正确做法是 padding-agnostic 的 `flip().argmax()` / `max(valid_index)`。
 - **验证**（HEAD，`python _audit_flow.py 1`）：mask=`[F,T,T,T]`（slot1..3 有效，右边界应取 slot3=4.0）：
@@ -337,7 +338,7 @@
 
 ## 3. 外围观察（不在 `icc_flow.py`/`test_icc_flow.py` 的审计范围，供 lead 归并参考）
 
-- **A4〔P0，已由并发修复者修复，我复验〕** `src/data_loaders/lumiere_pairs.py::collate` 的 `vol_mask`：
+- **A4〔P0，已修复（commit 876ecd6 F1，数据/指标审计轮独立发现），我复验〕** `src/data_loaders/lumiere_pairs.py::collate` 的 `vol_mask`：
   HEAD 版写 `vol_mask[i, :vi] = True; vol_mask[i, vi] = True`，而 state 槽是索引 `v`。混长 batch 下：第一个 padding 槽被标成“真实”，state 槽被标成“padding”。
   HEAD 实测（`_audit_flow.py 14`，history 长度 [5,1,2,3]）：
   ```
@@ -346,10 +347,10 @@
   history real-slot count matches lengths?: False
   I2: garbage (1e6) in padded history slots -> max |source diff|: 1000000.0
   ```
-  → **I2 在 HEAD 端到端被破坏**：`build_source` 会把这个 zero-pad 槽当 valid（且其 times=query → dt=0 → 权重≈1），源坍缩到全零体积；同时 state 被 attention mask 掉。
-  当前快照已修：pattern `['111111','100001','110001','111001']`、state 全 True、计数匹配、garbage 泄漏 `0.0`。**建议 add 一条 collate 单测**（见 发现 14 第 12 条）。
-- **I4 文档 claim**：`docs/DESIGN.md`/`fm_utils/dit3d.py` 注释写“零初始化 = identity predictor / baseline”，但零初始化预测的是**加权源**；在 `V≥2` 且 source≠anchor 时初始 `change_corr` 可到 −1（实测 −1.0000）。建议改写为“零初始化 = 源预测器（velocity=0），与恒等基线不同”。I4 本身（初始预测=源）PASS。
-- **`win_rate` 文档**：`docs/DESIGN.md:199`、`README.md:84` 写“恒等预测器 win_rate = 0.5”，实际严格 `<` 定义为 **0.0**（metrics.py 已被并发修复者加了注释，文档未同步）。
+  → **I2 在 83e1e37 口径端到端被破坏**：`build_source` 会把这个 zero-pad 槽当 valid（且其 times=query → dt=0 → 权重≈1），源坍缩到全零体积；同时 state 被 attention mask 掉。修复者的提交信息里还给出了更狠的下游后果：anchor 取到零体积 → 恒等预测器 `change_corr` 实测 0.9668（假阳性）、`win_rate` 变成“击败全零”=1.0。
+  当前 HEAD 已修：pattern `['111111','100001','110001','111001']`、state 全 True、计数匹配、garbage 泄漏 `0.0`。**建议 add 一条 collate 单测**（见 发现 14 第 12 条）。
+- **I4 文档 claim（未修，仍 open）**：`docs/DESIGN.md:88` 仍写“速度头零初始化 ⇒ 初始 `v≡0`，即起点严格等于恒等预测器”，但零初始化预测的是**加权源**；在 `V≥2` 且 source≠anchor 时初始 `change_corr` 可到 −1（我实测 −1.0000）。建议改写为“零初始化 = 源预测器（velocity=0），与恒等基线不同”。I4 本身（初始预测=源）PASS。
+- **`win_rate` 文档（已修）**：`docs/DESIGN.md:199` / `README.md:87` / `HPO_PLAN.md:98` 已同步为“严格 beats-floor，恒等预测器 = 0”（commit 876ecd6）。我复验 `win_rate(identity)=0.0` 与文档一致。
 - **`time_scale` 接口**：并发修改后 `ICC3DDiT.__init__` 新增 `time_scale: float = 1000.0`（τ 正弦嵌入缩放）。`ICCFlow.__init__` 尚未暴露/传入该参数（用默认值）。若 HPO 要搜它，需要在 `ICCFlow`/`train.py::build_model` 里透传——属接口跟进，不是 bug。
 - **`predict()` 每步重编码 history**：常驻 `ACC3DDiT.forward` 会对 history 做完整 stem 前向（BioFlow 缓存 history token）。这是 backbone 性能问题（dit3d 审计范围），提醒不要把它算在 Euler 实现头上。
 
