@@ -24,12 +24,14 @@
 ```bash
 pip install -r requirements.txt
 
-# 1) 自测（CPU，不需要数据）—— 五套全过
-python src/tests/test_pipeline.py     # 端到端：合成数据 → 训练 → 评估 → 基线
-python src/tests/test_pairs.py        # 数据契约（collate / anchor / load_split）
-python src/tests/test_fixes.py        # τ 尺度 / stochastic depth / θ / mask 校验
-python src/tests/test_attention.py    # SDPA vs 手写 等价
-python src/tests/test_icc_flow.py     # 源 / 损失 / 采样 / σ
+# 1) 自测（CPU，不需要数据）—— 七套全过
+python src/tests/test_pipeline.py       # 端到端：合成数据 → 训练 → 评估 → 基线
+python src/tests/test_review_fixes.py   # 审查回归（resume / GradScaler / grad_accum）
+python src/tests/test_baselines.py      # LCI / mean / linear 边界
+python src/tests/test_pairs.py          # 数据契约（collate / anchor / load_split）
+python src/tests/test_fixes.py          # τ 尺度 / stochastic depth / θ / mask 校验
+python src/tests/test_attention.py      # SDPA vs 手写 等价
+python src/tests/test_icc_flow.py       # 源 / 损失 / 采样 / σ
 
 # 2) 参数量表（对照 CRONOS 的 7.8M）
 python probes/param_table.py
@@ -88,11 +90,13 @@ src/
   train.py             训练（bf16 / 梯度累积 / resume / 早停）
   eval.py              测试集评估 + 基线对照 + Δτ 扫描
   tests/
-    test_pipeline.py   端到端（含 eval.py）
-    test_pairs.py      数据契约
-    test_fixes.py      审计修复回归
-    test_attention.py  SDPA vs 手写
-    test_icc_flow.py   流方法
+    test_pipeline.py      端到端（含 eval.py）
+    test_review_fixes.py  独立审查回归
+    test_baselines.py     LCI / mean / linear 边界
+    test_pairs.py         数据契约
+    test_fixes.py         审计修复回归
+    test_attention.py     SDPA vs 手写
+    test_icc_flow.py      流方法
 ```
 
 ## 关键设计（详见 `docs/DESIGN.md`）
