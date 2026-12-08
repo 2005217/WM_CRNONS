@@ -65,6 +65,9 @@ def build_model_empty_keys() -> set:
         'dataset_location', 'amp', 'grad_accum', 'patience', 'min_epochs',
         'dtime_every', 'dtime_batch', 'eval_every', 'amp_dtype', 'save_every',
         'init_from', 'attn_layout', 'same_pos_bias',
+        # eval-only keys: read by src/eval.py, not by training. Listing them here
+        # keeps the "unconsumed key" warning meaningful.
+        'value_range', 'baselines',
     }
 
 
@@ -129,6 +132,73 @@ def build_model(cfg: dict) -> ICCFlow:
         same_pos_bias=str(cfg.get('same_pos_bias', 'none')),
     )
     return ICCFlow(**keys)
+
+
+def _fmt_hms(sec: float) -> str:
+    """秒 -> 人类可读的时长（x.x s / x.x min / x.x h）。"""
+    if not math.isfinite(sec) or sec < 0:
+        return '?'
+    if sec < 60:
+        return f'{sec:.1f}s'
+    if sec < 3600:
+        return f'{sec / 60:.1f}min'
+    return f'{sec / 3600:.2f}h'
+
+
+class _Progress:
+    """极简进度条 + ETA，**不依赖 tqdm**。
+
+    在 tty 上用 ``\\r`` 原地刷新；重定向到文件（``tee`` / ``nohup``）时改成
+    每 ``log_interval`` 步打一行，避免日志里塞满回车符。
+
+    用法::
+
+        bar = _Progress(len(dl_trn), desc='ep 0/150')
+        for batch in dl_trn:
+            ...
+            bar.update(loss=float(loss))
+        bar.close()
+    """
+
+    def __init__(self, total: int, desc: str = '', log_interval: int = 10,
+                 width: int = 24):
+        self.total = max(1, int(total))
+        self.desc = desc
+        self.n = 0
+        self.log_interval = max(1, int(log_interval))
+        self.width = width
+        self.t_start = time.time()
+        self.tty = bool(getattr(sys.stdout, 'isatty', lambda: False)())
+        self._last_print = 0
+
+    def _render(self, extra: str = '') -> str:
+        frac = self.n / self.total
+        filled = int(self.width * frac)
+        bar = '#' * filled + '-' * (self.width - filled)
+        elapsed = time.time() - self.t_start
+        per = elapsed / self.n if self.n else 0.0
+        eta = per * (self.total - self.n)
+        return (f'{self.desc} [{bar}] {self.n}/{self.total} steps  '
+                f'{per:.2f}s/step  eta {_fmt_hms(eta)}  {extra}').rstrip()
+
+    def update(self, n: int = 1, **extra):
+        self.n += n
+        extra_s = ' '.join(f'{k}={v:.4f}' if isinstance(v, float) else f'{k}={v}'
+                           for k, v in extra.items())
+        if self.tty:
+            sys.stdout.write('\r' + self._render(extra_s)[:200])
+            sys.stdout.flush()
+        elif self.n - self._last_print >= self.log_interval:
+            self._last_print = self.n
+            print(self._render(extra_s), flush=True)
+
+    def close(self, extra: str = ''):
+        if self.tty:
+            sys.stdout.write('\r' + self._render(extra).ljust(200)[:200] + '\n')
+            sys.stdout.flush()
+        elif extra and self.n != self._last_print:
+            # 只有自上次打印后又前进过才补一行，避免和最后一次 update 重复
+            print(self._render(extra), flush=True)
 
 
 # ------------------------------------------------------------------ smoke data
@@ -477,12 +547,21 @@ def main(argv=None) -> int:
         opt.zero_grad(set_to_none=True)
         micro = 0
         n_batches = len(dl_trn)
+        ep_t0 = time.time()
+        log_int = int(cfg.get('log_interval', 10))
+        # 进度条计的是**优化步**，不是 micro-batch；每 epoch 的优化步数是
+        # ceil(n_batches / grad_accum)（末尾不足一个窗口也会 flush）。
+        steps_target = max(1, math.ceil(n_batches / grad_accum))
+        bar = _Progress(steps_target, desc=f'ep {ep:3d}/{epochs}',
+                        log_interval=log_int)
+        last_loss = float('nan')
         for bi, batch in enumerate(dl_trn):
             batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
             with torch.autocast(device_type=device.type, dtype=amp_dtype,
                                 enabled=amp_dtype is not None):
                 resp = model.training_step(batch)
                 loss = resp['loss'] / grad_accum
+            last_loss = float(loss.detach())
             # A single non-finite loss poisons every weight (and the EMA) while
             # the loop happily runs to completion and writes only last.pt.
             if not torch.isfinite(loss):
@@ -493,6 +572,7 @@ def main(argv=None) -> int:
                 # GradScaler has NOT been unscale_()d yet, so no update() needed.
                 opt.zero_grad(set_to_none=True)
                 micro = 0
+                bar.update(n=0, loss=last_loss)
                 continue
 
             scaler.scale(loss).backward()
@@ -500,6 +580,7 @@ def main(argv=None) -> int:
             # Flush a partial window on the last batch so the remainder is not
             # silently dropped (10 batches with grad_accum=3 used to train on 9).
             if micro < grad_accum and bi != n_batches - 1:
+                bar.update(n=0, loss=last_loss)
                 continue
             micro = 0
 
@@ -515,6 +596,7 @@ def main(argv=None) -> int:
                 # window raises "unscale_() has already been called".
                 scaler.update()
                 opt.zero_grad(set_to_none=True)
+                bar.update(n=1, loss=last_loss)
                 continue
             scaler.step(opt)
             scaler.update()
@@ -522,12 +604,25 @@ def main(argv=None) -> int:
             sched.step()
             ema.update(model)
             step += 1
-            if step % int(cfg.get('log_interval', 10)) == 0:
+            bar.update(n=1, loss=last_loss)
+            if step % log_int == 0:
                 logs = {k: round(float(v), 6) for k, v in resp['logs'].items()}
-                print(f'ep {ep:3d} step {step:5d} lr {sched.get_last_lr()[0]:.2e} {logs}')
+                print(f'ep {ep:3d} step {step:5d} '
+                      f'lr {sched.get_last_lr()[0]:.2e} {logs}', flush=True)
             if step >= total:
                 stop = True
                 break
+
+        ep_dt = time.time() - ep_t0
+        steps_this_ep = max(1, bar.n)
+        bar.close(extra=f'loss={last_loss:.4f}')
+        elapsed = time.time() - t0
+        epochs_left = max(0, epochs - (ep + 1))
+        eta = ep_dt * epochs_left
+        print(f'  [ep {ep:3d}] {steps_this_ep} steps in {_fmt_hms(ep_dt)} '
+              f'({ep_dt / steps_this_ep * 1000:.0f} ms/step)  '
+              f'loss={last_loss:.4f}  elapsed {_fmt_hms(elapsed)}  '
+              f'eta {_fmt_hms(eta)}', flush=True)
 
         if step == 0:
             raise SystemExit(
