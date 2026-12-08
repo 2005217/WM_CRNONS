@@ -1,0 +1,32 @@
+# --- python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# --- data & weights (never commit) ---
+data/
+checkpoints/
+*.npy
+*.npz
+*.pth
+*.pt
+*.nii
+*.nii.gz
+*.zip
+
+# --- runtime scratch ---
+.ants_absorption_tmp/
+.ants_tmp/
+*.log
+*.json.tmp
+runs/
+# eval.py / scripts 的输出目录
+eval/
+logs/
+
+# --- editors / OS ---
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

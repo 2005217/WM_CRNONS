@@ -1,0 +1,116 @@
+# ICC-WM on LUMIERE -- glioma MRI, variable-length history, irregular weeks.
+#
+# Usage:
+#   export DATASET_LOCATION=/home/w/llc/WM_CRONOS/data/lumiere_reg
+#   python src/train.py --config configs/lumiere.yaml
+#
+# Every architectural default below is justified in docs/DESIGN.md.
+# Experiment ladder and the deferred B/C designs live in docs/EXPERIMENT_PLAN.md.
+
+model_type: icc_flow      # only icc_flow exists; asserted at startup
+
+# ---------------------------------------------------------------- data
+protocol: all            # all causal (history -> later visit) pairs | last
+max_k: 6                 # at most 6 most recent history scans per sample
+bucket_weeks: 8          # horizon bucket for the e(dt) table used by the hinge
+batch_size: 2
+num_workers: 2
+
+# ---------------------------------------------------------------- 1) encoder
+in_shape: [96, 96, 64]   # (D, H, W) per volume; 96x96x64 is the LUMIERE release
+in_ch: 1
+patch: 16                # /16 -> 6x6x4 = 144 tokens per volume
+enc_channels: [32, 64, 128, 256]
+
+# ---------------------------------------------------------------- 3) DiT
+depth: 6                 # DiT-S / VolDiT-XS use 6; D_crit ~ W^0.44 ~ 11.5 @ W=256
+width: 384
+heads: 6                 # head_dim = 64, fixed across all DiT sizes
+# 注意力布局（设计 B）：
+#   full     —— 一次全局自注意力，序列 = (V+1)×144 个 token（默认）
+#   factored —— 因式分解时空注意力：时间轴在 (V+1) 个体积间做 attention
+#               （1 维 RoPE 占满 head 64 维 = 32 个频率对，比 full 的 8 个高 4×），
+#               空间轴在每个体积的 144 个位置间做 attention（3 维 RoPE，32/16/16）。
+#   ⚠️ factored 会 +27% 参数（每块两套 qkv/proj，adaLN 从 6d 变 9d）。
+#   详见 docs/EXPERIMENT_PLAN.md §4。
+attn_layout: full
+# 设计 C：同位置跨时间的可学 bias（只作用在「历史↔历史」，状态行恒为 0）。
+#   none        —— 关闭（默认）
+#   global      —— 1 个参数
+#   head        —— heads 个参数（推荐，让不同头分工）
+#   layer_head  —— depth×heads 个参数
+# ⚠️ 与 attn_layout: factored 互斥 —— factored 的时间轴已经把这个关系变成
+#    结构保证，再叠 bias 是重复；两者同时开会在构造时 raise。
+# ⚠️ 打开后会**关掉 flash**（float attn_mask 需物化 N×N）；patch=16 可接受
+#    （K=1008，bf16 约 24 MB/层），patch=8 直接出局。
+same_pos_bias: none
+mlp_ratio: 4.0
+dropout: 0.0
+drop_path: 0.1           # stochastic depth (per-sample whole-branch skip)
+# 可选：用 VolDiT-XS 的 6 个 DiT block 初始化（唯一公开权重的 384 宽 3D DiT）。
+# 只搬 attn.qkv/proj、mlp.fc1/fc2、adaLN；stem/head 仍随机初始化。
+# 实测：60 张量 0 mismatch；4D RoPE 带来的 block 输出扰动 18.3%
+# （其中 11.1pp 来自 VolDiT 从未见过的时间轴）。见 docs/PRETRAINED_WANTED.md §9。
+# 留空 = 从零训练。
+init_from: ""
+
+# ---------------------------------------------------------------- 4) decoder
+dec_channels: [128, 64, 32, 16]
+
+# ---------------------------------------------------------------- 5) flow
+dt0_weeks: 4.0           # RoPE time unit: position = week / dt0
+sigma_max: 0.0           # stochastic interpolant; 0 = deterministic path
+# i2sb     : sigma = sigma_max * sqrt(t(1-t))  -- endpoints zero, unbounded
+#            derivative, so the objective regresses the displacement x1-x0
+#            (the I2SB paper's own choice)
+# parabola : sigma = 4*sigma_max*t(1-t)        -- bounded derivative, exact
+#            interpolant velocity (x1-x0) + sigma'(t)*eps
+sigma_schedule: i2sb
+source_mode: weighted    # weighted | last | mean | noise
+source_sigma_b: 0.5
+source_noise: 0.0
+source_aug_prob: 0.0
+identity_hinge_w: 0.0
+seg_aux_w: 0.0
+# 只影响评估时 linear 基线的裁剪范围。null = 不裁剪。
+# ⚠️ 不要写 [0,1]：LUMIERE 经 filter_and_normalize 后的实际强度范围约
+#    [-0.38, 1.37]（2026-12-08 在服务器实测 trn/val/tst 三份一致）。
+#    硬裁剪到 [0,1] 会把这个基线悄悄削弱。
+value_range: null
+# 评估时报告哪些基线。三个角色不同，**不要只看一个**：
+#   lci    —— 恒等地板（change_corr 恒为 0），主判据，不要去掉
+#   mean   —— 历史均值；LUMIERE 上 Δ-Pearson 已有 ~0.37，是真正的竞争对手
+#   linear —— 最后两次外推；Δ-Pearson ~-0.23，**负对照**（排除"任务只是外推"）
+baselines: [lci, mean, linear]
+
+# ---------------------------------------------------------------- optimisation
+lr: 1.0e-4
+weight_decay: 0.01
+# 训练预算：和 CRONOS 对齐。
+#   CRONOS 在 LUMIERE 上用 num_epochs=500，但它的 __len__ 是**患者数**（48），
+#   一个样本 = 一条完整轨迹（最后访视为 target）-> 24 步/epoch x 500 = 12,000 步。
+#   我们是 317 对 / 有效 batch 4 -> 80 步/epoch
+#       150 epoch = 12,000 步（= CRONOS 的步数）
+#       500 epoch = 40,000 步（3.3x CRONOS）
+#   取 500 是为了"和基底方法同样的 epoch 预算"，实际收敛点由早停决定；
+#   每步成本比 CRONOS 低（96^3 U-Net 8 通道 vs 我们更小的 DiT），所以可负担。
+num_epochs: 500
+warmup_ratio: 0.05
+grad_clip: 1.0
+ema_decay: 0.999
+log_interval: 10
+grad_accum: 2            # effective batch 4; ConvStem activations are the memory hog
+amp: true                # bf16 autocast on CUDA (fp32 on CPU / unsupported GPUs)
+amp_dtype: bf16
+val_batches: 0           # 0 = whole val split. 8 silently restricts to ~4 patients
+eval_every: 2            # validating every epoch costs ~1 extra epoch of compute
+n_eval_steps: 20         # Euler steps at validation
+n_infer_steps: 50        # Euler steps at test time
+patience: 30             # early stop after this many *evals* without improvement
+min_epochs: 20
+save_every: 10           # periodic resume checkpoint (last.pt), 0 = only at the end
+dtime_every: 10          # run the Delta-tau sweep every N epochs (0 = never)
+
+# ---------------------------------------------------------------- misc
+seed: 0
+save_dir: checkpoints/lumiere_icc
