@@ -171,6 +171,16 @@ def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
     summary = {k: nanavg(vv) for k, vv in acc.items()}
     summary['n_cases'] = float(n_cases)
     summary['n_empty_roi'] = float(n_empty_roi)
+    # params / model shape: lets scripts/compare_arms.py print the size column
+    net = getattr(model, 'net', model)
+    summary['params'] = int(model.num_parameters(trainable_only=False))
+    summary['width'] = int(getattr(net, 'dim', 0))
+    summary['patch'] = int(getattr(net, 'patch', 0))
+    summary['tokens_per_vol'] = int(getattr(net, 'n_tokens', 0))
+    summary['depth'] = len(getattr(net, 'blocks', []))
+    heads = getattr(net, 'blocks', None)
+    if heads:
+        summary['heads'] = int(getattr(heads[0].attn, 'heads', 0))
     return summary, rows
 
 
