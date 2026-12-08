@@ -35,7 +35,7 @@ from data_loaders.lumiere_pairs import (LongitudinalPairs, build_e_table, collat
                                         load_split)
 from methods.icc_flow import ICCFlow
 from utils import metrics as M
-from utils.baselines import BASELINES, last_valid_index
+from utils.baselines import BASELINES, build_baseline, last_valid_index
 
 
 # --------------------------------------------------------------------- model
@@ -87,8 +87,15 @@ def build_model(cfg: dict) -> ICCFlow:
 # ---------------------------------------------------------------- evaluation
 @torch.no_grad()
 def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
-             n_steps: int, baselines: tuple[str, ...] = tuple(BASELINES)):
-    """Return ``(summary, per_case_rows)``."""
+             n_steps: int, baselines: tuple[str, ...] = tuple(BASELINES),
+             value_range: tuple[float, float] | None = None):
+    """Return ``(summary, per_case_rows)``.
+
+    ``value_range`` is forwarded to the ``linear`` baseline only (see
+    ``utils.baselines.baseline_linear``).  ``None`` = no clamp, which is right
+    for LUMIERE: its normalised intensities span about ``[-0.38, 1.37]``, not
+    ``[0, 1]`` -- a hardcoded clamp there would silently handicap the baseline.
+    """
     keys = None
     acc: dict[str, list] = {}
     rows: list[dict] = []
@@ -111,7 +118,11 @@ def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
 
         preds = {'model': model.predict(batch, n_steps=n_steps)}
         for name in baselines:
-            preds[name] = BASELINES[name](hist, times, mask)
+            if name == 'linear':
+                preds[name] = build_baseline('linear', hist, times, mask,
+                                             value_range=value_range)
+            else:
+                preds[name] = BASELINES[name](hist, times, mask)
 
         roi = seg > 0
         has_roi = roi.reshape(b, -1).any(1)
@@ -263,6 +274,11 @@ def main(argv=None) -> int:
                     help='0 = all (default). Useful for a quick sanity run.')
     ap.add_argument('--dtime-batches', type=int, default=0,
                     help='batches used by the Delta-tau sweep; 0 = all')
+    ap.add_argument('--value-range', type=float, nargs=2, default=None,
+                    metavar=('LO', 'HI'),
+                    help='clamp the LINEAR baseline to [LO,HI]. Default: no '
+                         'clamp, which is right for LUMIERE (its intensities '
+                         'are not in [0,1]).')
     ap.add_argument('--force', action='store_true',
                     help='overwrite an existing --out directory')
     args = ap.parse_args(argv)
@@ -291,6 +307,13 @@ def main(argv=None) -> int:
 
     n_steps = int(args.n_steps or cfg.get('n_infer_steps', 50))
     baselines = tuple(BASELINES)
+    # Optional clamp for the ``linear`` baseline only.  ``null`` in the config
+    # means "no clamp", which is correct here: LUMIERE intensities are not in
+    # [0, 1] (measured about [-0.38, 1.37]).
+    vr = args.value_range if args.value_range else cfg.get('value_range')
+    if vr is not None:
+        vr = (float(vr[0]), float(vr[1]))
+    print(f'value_range: {vr if vr is not None else "(no clamp on linear)"}')
     if args.limit_batches:
         # cheap smoke path: wrap the loader
         def _iter():
@@ -302,7 +325,8 @@ def main(argv=None) -> int:
     else:
         dl_eval = dl
 
-    summary, rows = evaluate(model, dl_eval, device, n_steps, baselines)
+    summary, rows = evaluate(model, dl_eval, device, n_steps, baselines,
+                             value_range=vr)
     dt = delta_t_sweep(model, dl, device, n_steps,
                        max_batches=int(args.dtime_batches))
 

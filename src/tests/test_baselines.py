@@ -36,12 +36,12 @@ hist = hist.unsqueeze(0)                              # (1,V,C,D,H,W)
 times = torch.tensor([[10.0, 5.0, 20.0]])             # t_prev=10 > t_last=5
 mask = torch.ones(1, 3, dtype=torch.bool)
 out = baseline_linear(hist, times, mask)
-check('linear 在 t_last<t_prev 时不爆炸（有界）',
-      float(out.abs().max()) <= 1.0 and torch.isfinite(out).all(),
+check('linear 在 t_last<t_prev 时不爆炸（有限且量级可控）',
+      torch.isfinite(out).all() and float(out.abs().max()) <= 10.0,
       f'max|out|={float(out.abs().max()):.3f}')
 
 # 正常情况：等距外推 1 步 => 值应该 = last + (last-prev)
-# 注意输出会被 clamp 到 [0,1]（与模型输出同一强度空间），所以测试值要在范围内
+# 默认**不裁剪**（LUMIERE 的强度范围不是 [0,1]，见 baseline_linear 的 docstring）
 hist2 = torch.stack([vol(0.2), vol(0.4)], 0).unsqueeze(0)
 times2 = torch.tensor([[1.0, 3.0, 5.0]])              # dt=2, 查询再 +2
 out2 = baseline_linear(hist2, times2, torch.ones(1, 3, dtype=torch.bool))
@@ -54,12 +54,38 @@ out3 = baseline_linear(hist2, times3, torch.ones(1, 3, dtype=torch.bool))
 check('linear 在 dt=0 时退化为 LCI', abs(float(out3.mean()) - 0.4) < 1e-5,
       f'{float(out3.mean()):.3f}')
 
-# 外推超出 [0,1] 时必须被裁剪，而不是产生非法强度
+# 默认不裁剪：默认值必须能超出 [0,1]（否则说明还有硬编码 clamp）
 times4 = torch.tensor([[1.0, 3.0, 100.0]])
 out4 = baseline_linear(hist2, times4, torch.ones(1, 3, dtype=torch.bool))
-check('linear 外推越界时被裁剪到 [0,1]',
-      float(out4.min()) >= 0.0 and float(out4.max()) <= 1.0,
+check('linear 默认不裁剪（可超出 [0,1]，因为 LUMIERE 强度不在 [0,1]）',
+      float(out4.max()) > 1.0 and torch.isfinite(out4).all(),
       f'[{float(out4.min()):.3f},{float(out4.max()):.3f}]')
+
+# 显式给 value_range 时才裁剪
+out5 = baseline_linear(hist2, times4, torch.ones(1, 3, dtype=torch.bool),
+                       value_range=(0.0, 1.0))
+check('linear 显式 value_range 时被裁剪到 [0,1]',
+      float(out5.min()) >= 0.0 and float(out5.max()) <= 1.0,
+      f'[{float(out5.min()):.3f},{float(out5.max()):.3f}]')
+
+out6 = baseline_linear(hist2, times4, torch.ones(1, 3, dtype=torch.bool),
+                       value_range=(-0.4, 0.5))
+check('linear 显式 value_range 生效（上界 0.5）',
+      abs(float(out6.max()) - 0.5) < 1e-6, f'{float(out6.max()):.3f}')
+
+try:
+    baseline_linear(hist2, times4, torch.ones(1, 3, dtype=torch.bool),
+                    value_range=(1.0, 0.0))
+    check('非法 value_range 报错', False)
+except ValueError:
+    check('非法 value_range 报错', True)
+
+# build_baseline 也要能透传
+from utils.baselines import build_baseline  # noqa: E402
+check('build_baseline 透传 value_range',
+      abs(float(build_baseline('linear', hist2, times4,
+                               torch.ones(1, 3, dtype=torch.bool),
+                               value_range=(0.0, 0.5)).max()) - 0.5) < 1e-6)
 
 # ============================================== win_rate 的 NaN 语义
 pred = torch.zeros(3, 1, D, H, W)

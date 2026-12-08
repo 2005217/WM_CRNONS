@@ -72,6 +72,11 @@ source_noise: 0.0
 source_aug_prob: 0.0
 identity_hinge_w: 0.0
 seg_aux_w: 0.0
+# 只影响评估时 linear 基线的裁剪范围。null = 不裁剪。
+# ⚠️ 不要写 [0,1]：LUMIERE 经 filter_and_normalize 后的实际强度范围约
+#    [-0.38, 1.37]（2026-12-08 在服务器实测 trn/val/tst 三份一致）。
+#    硬裁剪到 [0,1] 会把这个基线悄悄削弱。
+value_range: null
 
 # ---------------------------------------------------------------- optimisation
 lr: 1.0e-4

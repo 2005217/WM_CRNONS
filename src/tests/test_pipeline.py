@@ -106,8 +106,15 @@ def main() -> int:
     for name, fn in BASELINES.items():
         pred = fn(hist, times, mask)
         check(f'baseline[{name}] 形状', tuple(pred.shape) == tuple(batch['target'].shape))
-        check(f'baseline[{name}] 有界', float(pred.min()) >= -1e-6 and float(pred.max()) <= 1 + 1e-6,
-              f'[{float(pred.min()):.3f},{float(pred.max()):.3f}]')
+        # 只有 lci / mean 保证落在输入强度范围内；linear 是外推，默认不裁剪
+        # （LUMIERE 真实强度约 [-0.38, 1.37]，不是 [0,1]），只需有限。
+        if name == 'linear':
+            check(f'baseline[{name}] 有限', bool(torch.isfinite(pred).all()),
+                  f'[{float(pred.min()):.3f},{float(pred.max()):.3f}]')
+        else:
+            check(f'baseline[{name}] 有界',
+                  float(pred.min()) >= -1e-6 and float(pred.max()) <= 1 + 1e-6,
+                  f'[{float(pred.min()):.3f},{float(pred.max()):.3f}]')
     # LCI 必须逐 bit 等于 anchor
     lci = BASELINES['lci'](hist, times, mask)
     check('baseline lci == anchor（恒等基线定义正确）', bool(torch.equal(lci, anchor)))

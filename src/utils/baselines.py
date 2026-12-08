@@ -86,13 +86,20 @@ def baseline_mean(history: torch.Tensor, vol_mask: torch.Tensor) -> torch.Tensor
 
 
 def baseline_linear(history: torch.Tensor, times: torch.Tensor,
-                    vol_mask: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+                    vol_mask: torch.Tensor, eps: float = 1e-6,
+                    value_range: tuple[float, float] | None = None) -> torch.Tensor:
     """Extrapolate the last inter-visit delta to the query time.
 
         pred = I_last + (I_last - I_prev) * (t_target - t_last) / (t_last - t_prev)
 
     Falls back to LCI when only one visit is available (the coefficient is then
     undefined), so this baseline is never worse-defined than LCI.
+
+    ``value_range``: optional ``(lo, hi)`` clamp.  **Default is no clamp** --
+    the previous hardcoded ``clamp(0, 1)`` assumed intensities lived in [0,1],
+    which is false for LUMIERE after ``filter_and_normalize`` (measured range
+    is about ``[-0.38, 1.37]``).  Clipping there silently handicapped this
+    baseline.  Pass an explicit range if you want the old behaviour.
     """
     b, v = history.shape[:2]
     ar = torch.arange(b, device=history.device)
@@ -113,7 +120,12 @@ def baseline_linear(history: torch.Tensor, times: torch.Tensor,
     has_two = (prev != last).to(history.dtype)
     coef = (coef * has_two).view(b, 1, 1, 1, 1)
     out = i_last + (i_last - i_prev) * coef
-    return out.clamp(0.0, 1.0)
+    if value_range is not None:
+        lo, hi = float(value_range[0]), float(value_range[1])
+        if hi <= lo:
+            raise ValueError(f'value_range must be (lo, hi) with hi > lo, got {value_range}')
+        out = out.clamp(lo, hi)
+    return out
 
 
 BASELINES = {
@@ -124,8 +136,11 @@ BASELINES = {
 
 
 def build_baseline(name: str, history: torch.Tensor, times: torch.Tensor,
-                   vol_mask: torch.Tensor) -> torch.Tensor:
+                   vol_mask: torch.Tensor,
+                   value_range: tuple[float, float] | None = None) -> torch.Tensor:
     if name not in BASELINES:
         raise ValueError(f'unknown baseline {name!r}; choose from {sorted(BASELINES)}')
+    if name == 'linear':
+        return baseline_linear(history, times, vol_mask, value_range=value_range)
     return BASELINES[name](history, times, vol_mask)
 
