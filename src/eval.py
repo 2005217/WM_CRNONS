@@ -123,6 +123,11 @@ def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
                                              value_range=value_range)
             else:
                 preds[name] = BASELINES[name](hist, times, mask)
+        # ``source`` = 模型自己的起点（v≡0，即只做 interval-weighted 平均）。
+        # 这是**必须报的参考线**：整数编码器的末层零初始化让 v≡0，所以
+        # 训练第 0 步的模型输出就等于 source。如果模型的 change_corr 与它
+        # 相同，说明"涨的那点分"全来自 source，不是学出来的。
+        preds['source'] = model._source(hist, times, mask)
 
         roi = seg > 0
         has_roi = roi.reshape(b, -1).any(1)
@@ -345,7 +350,8 @@ def main(argv=None) -> int:
     dt = delta_t_sweep(model, dl, device, n_steps,
                        max_batches=int(args.dtime_batches))
 
-    names = ('model',) + baselines
+    # 'source' 是模型自己的起点，和基线并列显示
+    names = ('model',) + baselines + ('source',)
     # Default output goes *under* the checkpoint name so evaluating a second
     # model on the same split cannot silently overwrite the first one's results.
     if args.out:

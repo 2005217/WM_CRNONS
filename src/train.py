@@ -473,6 +473,11 @@ def main(argv=None) -> int:
         ema.shadow.eval()
         keys = None
         acc = {}
+        # 「source 参考线」：模型自己 v≡0 时的输出（interval-weighted 平均）。
+        # 诊断上很重要 —— ConvHead 末层零初始化让训练第 0 步的 pred 就等于
+        # source，所以 epoch 0 的 change_corr 全是 source 贡献的。只有
+        # change_corr_model 明显高于 change_corr_source，才说明网络学到了东西。
+        acc_src = {}
         empty_roi = 0
         n_cases = 0
         for bi, batch in enumerate(dl_val):
@@ -495,6 +500,7 @@ def main(argv=None) -> int:
                 for kk in keys:
                     acc[f'{kk}_full'] = []
                     acc[f'{kk}_roi'] = []
+                    acc_src[f'{kk}_roi'] = []
             for kk in keys:
                 # weight by the number of cases that actually contributed, not by
                 # the batch size (a batch can contain NaN/empty-ROI cases)
@@ -503,9 +509,19 @@ def main(argv=None) -> int:
                 acc[f'{kk}_roi'].append(
                     (roi_masked[kk], roi_masked.get(f'{kk}_n', int(has_roi.sum()))))
 
+            src = ema.shadow._source(batch['history'], batch['times'],
+                                     batch['vol_mask'])
+            src_roi = M.summarise(src, gt, anchor, mask=roi)
+            for kk in keys:
+                acc_src[f'{kk}_roi'].append(
+                    (src_roi[kk], src_roi.get(f'{kk}_n', int(has_roi.sum()))))
+
         if keys is None:
             return {}
         out = {k: _nanavg(v) for k, v in acc.items()}
+        # 只挑两个最关键的 source 指标进日志，避免刷屏
+        for kk in ('change_corr', 'nrmse'):
+            out[f'{kk}_source_roi'] = _nanavg(acc_src[f'{kk}_roi'])
         out['n_val_cases'] = float(n_cases)
         out['empty_roi_cases'] = float(empty_roi)
         if do_dtime:
