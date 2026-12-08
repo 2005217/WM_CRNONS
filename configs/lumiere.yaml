@@ -77,11 +77,24 @@ seg_aux_w: 0.0
 #    [-0.38, 1.37]（2026-12-08 在服务器实测 trn/val/tst 三份一致）。
 #    硬裁剪到 [0,1] 会把这个基线悄悄削弱。
 value_range: null
+# 评估时报告哪些基线。三个角色不同，**不要只看一个**：
+#   lci    —— 恒等地板（change_corr 恒为 0），主判据，不要去掉
+#   mean   —— 历史均值；LUMIERE 上 Δ-Pearson 已有 ~0.37，是真正的竞争对手
+#   linear —— 最后两次外推；Δ-Pearson ~-0.23，**负对照**（排除"任务只是外推"）
+baselines: [lci, mean, linear]
 
 # ---------------------------------------------------------------- optimisation
 lr: 1.0e-4
 weight_decay: 0.01
-num_epochs: 150
+# 训练预算：和 CRONOS 对齐。
+#   CRONOS 在 LUMIERE 上用 num_epochs=500，但它的 __len__ 是**患者数**（48），
+#   一个样本 = 一条完整轨迹（最后访视为 target）-> 24 步/epoch x 500 = 12,000 步。
+#   我们是 317 对 / 有效 batch 4 -> 80 步/epoch
+#       150 epoch = 12,000 步（= CRONOS 的步数）
+#       500 epoch = 40,000 步（3.3x CRONOS）
+#   取 500 是为了"和基底方法同样的 epoch 预算"，实际收敛点由早停决定；
+#   每步成本比 CRONOS 低（96^3 U-Net 8 通道 vs 我们更小的 DiT），所以可负担。
+num_epochs: 500
 warmup_ratio: 0.05
 grad_clip: 1.0
 ema_decay: 0.999

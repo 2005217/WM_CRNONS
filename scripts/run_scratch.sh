@@ -26,7 +26,7 @@ for f in trn_lumiere.npy val_lumiere.npy tst_lumiere.npy; do
 done
 
 PY=${PY:-python}
-EPOCHS=${EPOCHS:-150}
+EPOCHS=${EPOCHS:-500}
 SEED=${SEED:-0}
 ARMS=${ARMS:-"d384 d256"}
 
