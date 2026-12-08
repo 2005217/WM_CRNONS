@@ -15,8 +15,9 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding='utf-8')
 
-REPO = Path(r'D:\WM_NESDE\WM_ICC')
-PY = r'D:\ANACONDA\envs\ode\python.exe'
+# 可移植：从 __file__ 推仓库根，Python 用当前解释器（别写死绝对路径）
+REPO = Path(__file__).resolve().parents[2]
+PY = sys.executable
 sys.path.insert(0, str(REPO / 'src'))
 
 import torch
@@ -31,7 +32,32 @@ def check(name, cond, extra=''):
         ok = False
 
 
-CK = Path(r'D:\Users\李罗诚\Documents\deepseek-harness\default-workspace\_ckpt\voldit_xs_luna.pth')
+def find_voldit_ckpt() -> Path | None:
+    """找 VolDiT-XS 权重。
+
+    顺序：``$VOLDIT_CKPT`` → ``<repo>/weights/`` → ``<repo>/../_ckpt/`` →
+    ``<cwd>/_ckpt/``。后三个是仓库相对路径，所以在服务器上（包内自带
+    ``weights/voldit_xs_luna.pth``）能直接找到；本地开发时如果权重在别处，
+    设 ``export VOLDIT_CKPT=/path/to/voldit_xs_luna.pth`` 即可。
+    找不到就 SKIP，不让测试失败。
+    """
+    cands = []
+    env = os.environ.get('VOLDIT_CKPT')
+    if env:
+        cands.append(Path(env))
+    cands += [
+        REPO / 'weights' / 'voldit_xs_luna.pth',
+        REPO.parent / '_ckpt' / 'voldit_xs_luna.pth',
+        REPO.parent / 'weights' / 'voldit_xs_luna.pth',
+        Path.cwd() / '_ckpt' / 'voldit_xs_luna.pth',
+    ]
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
+
+
+CK = find_voldit_ckpt()
 
 # ---------------------------------------------------------------- 1) 静态检查
 from utils.pretrained import _find_state_dict, build_block_state_dict  # noqa: E402
@@ -44,8 +70,8 @@ check('train.py 读取 init_from', "cfg.get('init_from')" in src_keys)
 check('train.py 把 init_from 列入 known keys', "'init_from'," in src_keys)
 
 # ---------------------------------------------------------------- 2) 真实加载
-if not CK.is_file():
-    print(f'[SKIP] 没有 {CK}，跳过真实加载测试')
+if CK is None:
+    print(f'[SKIP] 没找到 VolDiT 权重（试过 $VOLDIT_CKPT 和仓库 weights/），跳过真实加载测试')
     print('\n' + ('ALL OK' if ok else 'SOME FAILED'))
     sys.exit(0 if ok else 1)
 

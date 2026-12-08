@@ -13,6 +13,7 @@
 **注意**：不能拿"模型输出"做等价性比较。``ConvHead`` 末层零初始化让初速度
 ``v ≡ 0``，两个模型会都输出全 0，测试会假通过。必须比较 **block 栈的输出 z**。
 """
+import os
 import sys
 from pathlib import Path
 
@@ -369,9 +370,26 @@ check('eval.build_model 透传 attn_layout',
 check('train.build_model_empty_keys 含 attn_layout',
       'attn_layout' in train_mod.build_model_empty_keys())
 
-CK = Path(r'D:\Users\李罗诚\Documents\deepseek-harness\default-workspace'
-          r'\_ckpt\voldit_xs_luna.pth')
-if CK.is_file():
+def find_voldit_ckpt() -> Path | None:
+    """找 VolDiT-XS 权重：$VOLDIT_CKPT → <repo>/weights/ → <repo>/../_ckpt/ → <cwd>/_ckpt/."""
+    cands = []
+    env = os.environ.get('VOLDIT_CKPT')
+    if env:
+        cands.append(Path(env))
+    cands += [
+        REPO / 'weights' / 'voldit_xs_luna.pth',
+        REPO.parent / '_ckpt' / 'voldit_xs_luna.pth',
+        REPO.parent / 'weights' / 'voldit_xs_luna.pth',
+        Path.cwd() / '_ckpt' / 'voldit_xs_luna.pth',
+    ]
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
+
+
+CK = find_voldit_ckpt()
+if CK is not None:
     from utils.pretrained import load_voldit_blocks  # noqa: E402
     m = ICCFlow(in_shape=(96, 96, 64), in_ch=1, patch=16,
                 enc_channels=(32, 64, 128, 256), dec_channels=(128, 64, 32, 16),

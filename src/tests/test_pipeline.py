@@ -17,8 +17,11 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding='utf-8')
 
-REPO = Path(r'D:\WM_NESDE\WM_ICC')
-PY = r'D:\ANACONDA\envs\ode\python.exe'
+# 可移植：从 __file__ 推仓库根，Python 用当前解释器。
+# （之前这两行写死了 Windows 路径 `D:\WM_NESDE\WM_ICC` / `D:\ANACONDA\...`，
+#   在 Linux 上直接 ModuleNotFoundError。别再写绝对路径。）
+REPO = Path(__file__).resolve().parents[2]
+PY = sys.executable
 sys.path.insert(0, str(REPO / 'src'))
 
 import numpy as np

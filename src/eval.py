@@ -306,7 +306,22 @@ def main(argv=None) -> int:
     print(f'split      : {args.split}  patients={len(pats)}  pairs={len(ds)}  bs={bs}')
 
     n_steps = int(args.n_steps or cfg.get('n_infer_steps', 50))
-    baselines = tuple(BASELINES)
+    # 基线集合可由 config 裁剪。三个的角色不同，别只看一个：
+    #   lci    = 恒等地板（change_corr 恒为 0），必须超越
+    #   mean   = 历史均值；LUMIERE 上 Δ-Pearson 已有 ~0.37，是真正的竞争对手
+    #   linear = 最后两次外推；Δ-Pearson ~-0.23，**负对照**（排除"任务只是
+    #            外推"这个质疑）
+    want = cfg.get('baselines')
+    if want is None:
+        baselines = tuple(BASELINES)
+    else:
+        baselines = tuple(str(b) for b in want)
+        unknown = [b for b in baselines if b not in BASELINES]
+        if unknown:
+            raise SystemExit(f'config baselines: unknown {unknown}; '
+                             f'choose from {sorted(BASELINES)}')
+        if not baselines:
+            raise SystemExit('config baselines: 至少保留一个基线（建议 lci）')
     # Optional clamp for the ``linear`` baseline only.  ``null`` in the config
     # means "no clamp", which is correct here: LUMIERE intensities are not in
     # [0, 1] (measured about [-0.38, 1.37]).
