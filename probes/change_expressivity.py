@@ -65,7 +65,7 @@ def main(argv=None) -> int:
                             max_k=int(cfg.get('max_k', 6)))
     ds = LongitudinalPairs(pats, protocol=str(cfg.get('protocol', 'all')),
                            max_k=int(cfg.get('max_k', 6)),
-                           e_table=e_table, hf=False)
+                           e_table=e_table, hflip=False)
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=False,
                     collate_fn=collate, num_workers=0)
     print(f'split={args.split}  patients={len(pats)}  pairs={len(ds)}')
