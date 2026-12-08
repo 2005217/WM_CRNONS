@@ -80,6 +80,7 @@ def build_model(cfg: dict) -> ICCFlow:
         seg_w=float(cfg.get('seg_aux_w', 0.0)),
         n_infer_steps=int(cfg.get('n_infer_steps', 50)),
         attn_layout=str(cfg.get('attn_layout', 'full')),
+        same_pos_bias=str(cfg.get('same_pos_bias', 'none')),
     )
 
 
@@ -182,6 +183,9 @@ def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
     summary['depth'] = len(blocks)
     layout = str(getattr(net, 'attn_layout', 'full'))
     summary['attn_layout'] = layout
+    summary['same_pos_bias'] = str(getattr(net, 'same_pos_bias_mode', 'none'))
+    if getattr(net, 'same_pos_bias', None) is not None:
+        summary['same_pos_bias_params'] = int(net.same_pos_bias.numel())
     if blocks:
         # 'full' -> DiTBlock.attn ; 'factored' (design B) -> attn_s / attn_t
         attn = getattr(blocks[0], 'attn', None) or getattr(blocks[0], 'attn_s', None)

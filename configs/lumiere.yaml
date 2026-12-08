@@ -34,6 +34,16 @@ heads: 6                 # head_dim = 64, fixed across all DiT sizes
 #   ⚠️ factored 会 +27% 参数（每块两套 qkv/proj，adaLN 从 6d 变 9d）。
 #   详见 docs/EXPERIMENT_PLAN.md §4。
 attn_layout: full
+# 设计 C：同位置跨时间的可学 bias（只作用在「历史↔历史」，状态行恒为 0）。
+#   none        —— 关闭（默认）
+#   global      —— 1 个参数
+#   head        —— heads 个参数（推荐，让不同头分工）
+#   layer_head  —— depth×heads 个参数
+# ⚠️ 与 attn_layout: factored 互斥 —— factored 的时间轴已经把这个关系变成
+#    结构保证，再叠 bias 是重复；两者同时开会在构造时 raise。
+# ⚠️ 打开后会**关掉 flash**（float attn_mask 需物化 N×N）；patch=16 可接受
+#    （K=1008，bf16 约 24 MB/层），patch=8 直接出局。
+same_pos_bias: none
 mlp_ratio: 4.0
 dropout: 0.0
 drop_path: 0.1           # stochastic depth (per-sample whole-branch skip)

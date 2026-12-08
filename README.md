@@ -33,14 +33,36 @@
 bash scripts/run_layout_ab.sh        # full vs factored 的 A/B
 ```
 
+## 同位置 bias（`same_pos_bias`，设计 C）
+
+给「同位置跨时间」这对关系一个可学的加分，**只作用在历史↔历史**，
+因此状态行恒为 0 —— 数学上不可能加剧恒等塌缩。
+
+| 模式 | 参数 | 说明 |
+|---|---|---|
+| `none` | 0 | 默认 |
+| `global` | 1 | 验证这条关系有没有用 |
+| `head` | heads | 推荐 |
+| `layer_head` | depth×heads | 浅层偏跨时间、深层偏空间 |
+
+⚠️ 与 `factored` 互斥（重复先验）；⚠️ 会关掉 flash；⚠️ **必须 `depth≥2`**
+（`depth=1` 时 bias 对输出可证明无影响，梯度恒为 0）。
+
+```bash
+python src/train.py --config configs/lumiere.yaml \
+  --override "width=256,heads=4,same_pos_bias=head" --out checkpoints/c_on
+```
+
 ## 快速开始
 
 ```bash
 pip install -r requirements.txt
 
-# 1) 自测（CPU，不需要数据）—— 九套全过
+# 1) 自测（CPU，不需要数据）—— 十一套全过
 python src/tests/test_pipeline.py       # 端到端：合成数据 → 训练 → 评估 → 基线
+python src/tests/test_layout_e2e.py     # 两种布局的 train→eval 接线
 python src/tests/test_factored.py       # 设计 B：等价性 / 掩码 / 因式分解语义
+python src/tests/test_same_pos_bias.py  # 设计 C：掩码 / 等价性 / 梯度 / 接线
 python src/tests/test_pretrained.py     # VolDiT-XS blocks 加载
 python src/tests/test_review_fixes.py   # 审查回归（resume / GradScaler / grad_accum）
 python src/tests/test_baselines.py      # LCI / mean / linear 边界
@@ -66,6 +88,8 @@ python src/eval.py --config configs/lumiere.yaml \
 # 6) 三组 A/B
 bash scripts/run_scratch.sh          # 从零：d384 vs d256
 bash scripts/run_layout_ab.sh        # 注意力布局：full vs factored
+python src/train.py --config configs/lumiere.yaml \
+  --override "width=256,heads=4,same_pos_bias=head" --out checkpoints/c_on
 python src/train.py --config configs/lumiere.yaml \
   --override "init_from=/path/voldit_xs_luna.pth" --out checkpoints/voldit
 
@@ -118,7 +142,9 @@ src/
   eval.py              测试集评估 + 基线对照 + Δτ 扫描
   tests/
     test_pipeline.py      端到端（含 eval.py）
+    test_layout_e2e.py    两种布局的 train→eval 接线
     test_factored.py      设计 B：等价性 / 掩码 / 因式分解语义
+    test_same_pos_bias.py 设计 C：掩码 / 等价性 / 梯度 / 接线
     test_pretrained.py    VolDiT-XS blocks 加载
     test_review_fixes.py  独立审查回归
     test_baselines.py     LCI / mean / linear 边界

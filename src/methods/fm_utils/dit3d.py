@@ -1,4 +1,4 @@
-﻿"""ICC-3D-DiT: conv patch encoder + diffusion-transformer blocks + conv decoder.
+"""ICC-3D-DiT: conv patch encoder + diffusion-transformer blocks + conv decoder.
 
 This is the backbone of ICC-WM.  It is a **hybrid** DiT in the sense that the
 volume <-> token conversion is done by convolutions, while every token-to-token
@@ -211,7 +211,18 @@ class RoPEAttention(nn.Module):
                 raise ValueError(f'every chunk must be even, got {self.chunks}')
 
     def forward(self, x: torch.Tensor, pos: torch.Tensor,
-                key_mask: torch.Tensor | None = None) -> torch.Tensor:
+                key_mask: torch.Tensor | None = None,
+                extra_bias: torch.Tensor | None = None,
+                bias_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """``extra_bias``/``bias_mask`` implement design C.
+
+        ``extra_bias`` is ``(H,)`` (or ``(1,)``) per-head additive score, and
+        ``bias_mask`` is a ``(N,N)`` 0/1 pattern of where it applies.  They are
+        combined into the SDPA ``attn_mask`` as a float tensor, which
+        **disables the flash kernel** (the ``N x N`` score matrix has to exist).
+        That is the documented price of design C: fine at ``patch=16``
+        (K=1008 -> ~24 MB per layer in bf16), impossible at ``patch=8``.
+        """
         b, n, c = x.shape
         qkv = self.qkv(x).reshape(b, n, 3, self.heads, self.dh).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
@@ -219,6 +230,33 @@ class RoPEAttention(nn.Module):
             q, k = apply_rope_4d(q, k, pos, theta=self.theta)
         else:
             q, k = apply_rope_nd(q, k, pos, self.chunks, theta=self.theta)
+
+        if extra_bias is not None:
+            # Design C: additive same-position bias.
+            #
+            # MUST use the explicit formulation, NOT SDPA with a float mask.
+            # PyTorch's fused SDPA backends do not backprop into `attn_mask`
+            # (the gradient comes back as zero), so a bias parameter passed
+            # that way can never be trained -- it looks fine in the forward
+            # pass and silently never learns. Verified: autograd grad was
+            # exactly 0 while a finite-difference dL/db was ~5e-3.
+            #
+            # No efficiency is lost anyway: a float mask already forces the
+            # N x N score matrix to be materialised, which is what blocks the
+            # flash kernel in the first place.
+            dtype = q.dtype
+            bias = extra_bias.reshape(1, -1, 1, 1).to(dtype)        # (1,H,1,1)
+            add = bias * bias_mask.to(dtype)                        # (1,H,N,N)
+            scores = (q @ k.transpose(-1, -2)) / math.sqrt(self.dh) + add
+            if key_mask is not None:
+                keep = key_mask[:, None, None, :]                   # (B,1,1,N)
+                scores = scores.masked_fill(~keep, torch.finfo(dtype).min)
+            attn = scores.softmax(dim=-1)
+            if self.dropout:
+                attn = F.dropout(attn, p=self.dropout, training=self.training)
+            out = attn @ v
+            out = out.transpose(1, 2).reshape(b, n, c)
+            return self.proj(out)
 
         # (B,N) bool -> (B,1,1,N); SDPA/`masked_fill` both read True as "keep".
         # Passing it broadcast instead of expanded is what lets flash skip the
@@ -255,6 +293,35 @@ class Mlp(nn.Module):
         return self.drop(self.fc2(self.act(self.fc1(x))))
 
 
+def build_same_pos_mask(grid: Sequence[int], n_vol: int,
+                        device=None) -> torch.Tensor:
+    """Design C 的 0/1 模式：只在「历史↔历史、同位置、不同体积」处为 1。
+
+    ``both_hist`` 让**状态块对应的整行都是 0**。这是一个关键性质：
+
+        状态 token 作为 query 时 bias 恒为 0
+        => 状态 token 的注意力分布完全不受设计 C 影响
+        => 数学上不可能加剧"状态 → 最近扫描"的恒等塌缩
+
+    所以 C 只改变"历史 token 怎么互相更新"，那个变化要通过第 2 层才间接
+    影响输出（第 1 层里所有 token 从同一份输入并行更新）。
+
+    稀疏度（V=3, N=144）：``V(V-1)N = 864`` 个 1，占 ``576² = 331,776`` 的 0.26%。
+    """
+    n = int(math.prod(int(g) for g in grid))
+    v = int(n_vol) - 1                       # 历史卷数
+    k = int(n_vol) * n
+    if v <= 1:
+        return torch.zeros(k, k, dtype=torch.bool, device=device)
+    idx = torch.arange(k, device=device)
+    blk = idx // n                           # 0..v-1 历史，v 状态
+    pos = idx % n
+    is_hist = blk < v
+    return ((is_hist[:, None] & is_hist[None, :])
+            & (pos[:, None] == pos[None, :])
+            & (blk[:, None] != blk[None, :]))
+
+
 class DiTBlock(nn.Module):
     """adaLN-Zero block: tau -> (shift, scale, gate) for attn and MLP."""
 
@@ -272,9 +339,11 @@ class DiTBlock(nn.Module):
         nn.init.zeros_(self.adaLN[-1].bias)
         self.drop_path = float(drop_path)
 
-    def forward(self, x, cond, pos, key_mask=None):
+    def forward(self, x, cond, pos, key_mask=None,
+                same_pos_bias=None, same_pos_mask=None):
         s1, sc1, g1, s2, sc2, g2 = self.adaLN(cond).chunk(6, dim=-1)
-        h = self.attn(modulate(self.norm1(x), s1, sc1), pos, key_mask)
+        h = self.attn(modulate(self.norm1(x), s1, sc1), pos, key_mask,
+                      extra_bias=same_pos_bias, bias_mask=same_pos_mask)
         x = x + g1.unsqueeze(1) * stochastic_depth(h, self.drop_path, self.training)
         h = self.mlp(modulate(self.norm2(x), s2, sc2))
         return x + g2.unsqueeze(1) * stochastic_depth(h, self.drop_path, self.training)
@@ -392,6 +461,7 @@ class FactoredDiTBlock(nn.Module):
 
 # ------------------------------------------------------------------- full model
 ATTENTION_LAYOUTS = ('full', 'factored')
+SAME_POS_MODES = ('none', 'global', 'head', 'layer_head')
 
 
 class ICC3DDiT(nn.Module):
@@ -427,6 +497,7 @@ class ICC3DDiT(nn.Module):
         time_scale: float = 1000.0,
         attn_impl: str = 'sdpa',
         attn_layout: str = 'full',
+        same_pos_bias: str = 'none',
     ):
         super().__init__()
         self.in_shape = tuple(int(s) for s in in_shape)
@@ -472,6 +543,30 @@ class ICC3DDiT(nn.Module):
         nn.init.zeros_(self.adaLN_out[-1].bias)
         self.head = ConvHead(width, patch, dec_channels, self.grid, out_ch=in_ch)
         self.rope = RoPE4D(width // heads, n_axes=4, theta=theta)
+
+        # ---------------------------------------------------- design C (bias)
+        # same_pos_bias: 给"同位置跨时间"这对关系一个**可学的直接加分**。
+        # 只有 1/6/36 个参数，但按 docs/EXPERIMENT_PLAN.md §5 只加在
+        # 历史↔历史 上，所以状态行的 bias 恒为 0 -> 数学上不可能加剧恒等塌缩。
+        self.same_pos_bias_mode = str(same_pos_bias)
+        if self.same_pos_bias_mode not in SAME_POS_MODES:
+            raise ValueError(f'same_pos_bias must be one of {SAME_POS_MODES}, '
+                             f'got {same_pos_bias!r}')
+        if self.same_pos_bias_mode != 'none' and self.attn_layout == 'factored':
+            # factored 已经把"同位置"变成结构保证（时间分支只在同一空间位置
+            # 的 token 之间做注意力），再叠这个 bias 就是重复的同一件事。
+            raise ValueError(
+                "same_pos_bias is redundant with attn_layout='factored': the "
+                'factored time axis already restricts each sequence to one '
+                'spatial position. Use the full layout to test the bias.'
+            )
+        if self.same_pos_bias_mode == 'none':
+            self.same_pos_bias = None
+        else:
+            rows = {'global': 1, 'head': 1, 'layer_head': depth}[self.same_pos_bias_mode]
+            cols = 1 if self.same_pos_bias_mode == 'global' else heads
+            self.same_pos_bias = nn.Parameter(torch.zeros(rows, cols))
+        self._sp_mask_cache: dict = {}
 
     # ------------------------------------------------------------------ utils
     def num_parameters(self, trainable_only: bool = True) -> int:
@@ -537,8 +632,22 @@ class ICC3DDiT(nn.Module):
             z = z4.reshape(b, (v + 1) * self.n_tokens, self.dim)
             token_mask = vol_mask.unsqueeze(-1).expand(b, v + 1, self.n_tokens)
             token_mask = token_mask.reshape(b, (v + 1) * self.n_tokens)
-            for blk in self.blocks:
-                z = blk(z, cond, pos, token_mask)
+            # Design C: the 0/1 pattern depends only on (V, N), never on tau or
+            # the data, so build it once per (V, device) and reuse.
+            sp_mask = None
+            if self.same_pos_bias is not None:
+                key = (int(v) + 1, z.device)
+                sp_mask = self._sp_mask_cache.get(key)
+                if sp_mask is None:
+                    sp_mask = build_same_pos_mask(self.grid, v + 1, z.device)
+                    self._sp_mask_cache[key] = sp_mask
+            n_shared = self.same_pos_bias.shape[0] if self.same_pos_bias is not None else 0
+            for i, blk in enumerate(self.blocks):
+                bias = None
+                if self.same_pos_bias is not None:
+                    bias = self.same_pos_bias[min(i, n_shared - 1)]
+                z = blk(z, cond, pos, token_mask,
+                        same_pos_bias=bias, same_pos_mask=sp_mask)
             z_state = z[:, -self.n_tokens:]
         else:
             # positions: time is shared by all N positions of a volume; the

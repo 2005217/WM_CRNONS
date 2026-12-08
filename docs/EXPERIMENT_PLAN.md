@@ -15,6 +15,7 @@
 |---|---|
 | 4D 分数 RoPE（时间/空间四轴，小数位置） | ✅ 有测试 |
 | **设计 B：因式分解时空注意力** | ✅ **已实现**（`attn_layout: factored`），30 项测试 |
+| **设计 C：同位置跨时间 bias** | ✅ **已实现**（`same_pos_bias`），30 项测试 |
 | **VolDiT-XS 预训练 blocks 初始化** | ✅ 已实现（`init_from`），60 张量 0 mismatch |
 | ConvStem(/16) + DiT(adaLN-Zero) + ConvHead | ✅ 有测试 |
 | attention 走 `F.scaled_dot_product_attention` | ✅ 与手写版数值一致 |
@@ -307,11 +308,66 @@ WIDTH=384 HEADS=6 bash scripts/run_layout_ab.sh  # L6/d384
 
 ---
 
-## 5. 设计 C：同位置 bias —— **暂不实现**
+## 5. 设计 C：同位置 bias —— **✅ 已实现（2026-12-08）**
+
+> ### 状态
+>
+> **代码已落地并测试通过**：`ICC3DDiT(same_pos_bias='global'|'head'|'layer_head')`，
+> 配置 `configs/lumiere.yaml: same_pos_bias: none|global|head|layer_head`，
+> 单元测试 `src/tests/test_same_pos_bias.py`（30 项）。
+>
+> **与 `attn_layout: factored` 互斥**：factored 的时间轴已经把"同位置跨时间"
+> 变成结构保证，再叠 bias 是重复的同一件事，构造时会 `raise`。
+>
+> ### 三个实测出来的关键事实（都写进了测试）
+>
+> **① `depth=1` 时 bias 对输出**可证明地**没有影响。**
+> bias 只改历史行；模型只解码状态行；第 1 层里所有 token 从同一份输入并行更新。
+> 所以 depth=1 + bias 的梯度**恒为 0** —— 这不是 bug，是设计意图。
+> 要训练 bias 必须 `depth >= 2`。
+>
+> **② 不能用 `F.scaled_dot_product_attention` 传 float mask 来实现 bias。**
+> PyTorch 的融合 SDPA **不会把梯度回传给 `attn_mask`**（返回的是 0），
+> 于是 bias 在 forward 里看起来生效、训练时**永远学不到**。
+> 实测：autograd 梯度精确为 0，而有限差分 dL/db ≈ 5e-3。
+> ⇒ 走显式分数计算（`scores + add → softmax → @v`）。反正 float mask
+> 本来就已经强制物化 N×N，所以这不算额外代价。
+>
+> **③ 三层零初始化串联会挡住到 bias 的梯度。**
+> `ConvHead.out` → `adaLN_out` → 每个 block 的 `adaLN` 门控，任一层为 0 都会
+> 精确截断。所以"训练第 0 步 bias 梯度为 0"是预期的；验证可训练性时
+> 必须先模拟暖机状态（测试里有 `warm_up_zero_inits`）。
+>
+> ### 参数与代价
+>
+> | 模式 | 参数 | 说明 |
+> |---|---|---|
+> | `none` | 0 | 默认 |
+> | `global` | **1** | 验证这条关系有没有用 |
+> | `head` | **heads**（6）| 推荐，让不同头分工 |
+> | `layer_head` | depth×heads（36）| 浅层偏跨时间、深层偏空间 |
+>
+> ⚠️ **关掉 flash**：float bias 需要物化 N×N。`patch=16` 可接受
+> （K=1008，bf16 约 24 MB/层）；**`patch=8` 直接出局**（K=8064）。
+>
+> ### A/B 怎么跑
+>
+> ```bash
+> # 基线（b=0）
+> python src/train.py --config configs/lumiere.yaml \
+>   --override "width=256,heads=4" --out checkpoints/c_off
+> # 加软先验
+> python src/train.py --config configs/lumiere.yaml \
+>   --override "width=256,heads=4,same_pos_bias=head" --out checkpoints/c_on
+> ```
+>
+> 判据：`change_corr_roi`（同时看 `mean` 基线）。
+> **额外可写进论文的**：训练后打印学到的 `b` ——
+> 正值 ⇒ 这条关系需要显式诱导；≈0 ⇒ 模型找到了别的路；负值 ⇒ 假设错了。
 
 ### 动机
 
-同上。给"同位置跨时间"这对关系一个**可学的直接加分**，用 1 个参数替代"让模型在
+给"同位置跨时间"这对关系一个**可学的直接加分**，用几个参数替代"让模型在
 1008 个 key 里自己找"。
 
 ### 公式

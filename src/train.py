@@ -64,7 +64,7 @@ def build_model_empty_keys() -> set:
         'ema_decay', 'log_interval', 'val_batches', 'seed', 'save_dir',
         'dataset_location', 'amp', 'grad_accum', 'patience', 'min_epochs',
         'dtime_every', 'dtime_batch', 'eval_every', 'amp_dtype', 'save_every',
-        'init_from', 'attn_layout',
+        'init_from', 'attn_layout', 'same_pos_bias',
     }
 
 
@@ -126,6 +126,7 @@ def build_model(cfg: dict) -> ICCFlow:
         seg_w=float(cfg.get('seg_aux_w', 0.0)),
         n_infer_steps=int(cfg.get('n_infer_steps', 50)),
         attn_layout=str(cfg.get('attn_layout', 'full')),
+        same_pos_bias=str(cfg.get('same_pos_bias', 'none')),
     )
     return ICCFlow(**keys)
 
