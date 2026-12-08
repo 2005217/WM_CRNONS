@@ -225,6 +225,7 @@ class ICCFlow(nn.Module):
         n_seg_classes: int = 4,
         # --- runtime
         n_infer_steps: int = 50,
+        attn_layout: str = 'full',
     ):
         super().__init__()
         self.net = ICC3DDiT(
@@ -232,6 +233,7 @@ class ICCFlow(nn.Module):
             enc_channels=enc_channels, dec_channels=dec_channels,
             depth=depth, width=width, heads=heads, mlp_ratio=mlp_ratio,
             dropout=dropout, drop_path=drop_path, dt0=dt0,
+            attn_layout=attn_layout,
         )
         self.in_shape = tuple(in_shape)
         self.in_ch = in_ch

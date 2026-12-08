@@ -54,6 +54,72 @@ def rope_frequencies(dim: int, theta: float = 10000.0, dtype=torch.float32) -> t
     return 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=dtype) / dim))
 
 
+def apply_rope_nd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    pos: torch.Tensor,
+    chunks: Sequence[int],
+    *,
+    theta: float = 10000.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate ``q``/``k`` by a position with **explicit per-axis channel splits**.
+
+    ``apply_rope_4d`` splits ``head_dim`` evenly across the axes.  Factored
+    space-time attention needs unequal splits:
+
+    * time axis alone  -> ``chunks=[64]``  (32 frequency pairs, 4x the
+      temporal resolution of the 4D-merged layout, which only gets 8)
+    * space axes       -> ``chunks=[32, 16, 16]`` for ``(d, h, w)``
+
+    Parameters
+    ----------
+    q, k : (B, H, N, Dh)
+    pos : (N, A) or (B, N, A) float tensor, ``A == len(chunks)``
+    chunks : per-axis channel counts; each even, and they must sum to ``Dh``.
+
+    Returns
+    -------
+    (q_rot, k_rot), same shapes as the inputs.
+    """
+    if q.shape != k.shape:
+        raise ValueError(f'q/k shape mismatch: {tuple(q.shape)} vs {tuple(k.shape)}')
+    if q.dim() != 4:
+        raise ValueError(f'expected (B,H,N,Dh), got {tuple(q.shape)}')
+    chunks = [int(c) for c in chunks]
+    dh = q.shape[-1]
+    if sum(chunks) != dh:
+        raise ValueError(f'rope chunks {chunks} do not sum to head_dim {dh}')
+    if any(c % 2 for c in chunks):
+        raise ValueError(f'every rope chunk must be even, got {chunks}')
+    n_axes = len(chunks)
+
+    pos_b = pos.to(torch.float32)
+    if pos_b.dim() == 2:
+        pos_b = pos_b.unsqueeze(0)
+    if pos_b.dim() != 3 or pos_b.shape[1] != q.shape[2] or pos_b.shape[2] != n_axes:
+        raise ValueError(
+            f'pos must be (N,{n_axes}) or (B,N,{n_axes}) with N={q.shape[2]}, '
+            f'got {tuple(pos.shape)}')
+
+    out_q, out_k = [], []
+    off = 0
+    for a, chunk in enumerate(chunks):
+        freqs = rope_frequencies(chunk, theta=theta,
+                                 dtype=torch.float32).to(pos_b.device)  # (chunk/2,)
+        angles = pos_b[..., a].unsqueeze(-1) * freqs          # (B, N, chunk/2)
+        # keep the rotation in q/k dtype (bf16 under autocast)
+        ca = angles.cos().to(q.dtype).unsqueeze(1)            # (B, 1, N, chunk/2)
+        sa = angles.sin().to(q.dtype).unsqueeze(1)
+        sl = slice(off, off + chunk)
+        qa, ka = q[..., sl], k[..., sl]
+        qa1, qa2 = qa.chunk(2, dim=-1)
+        ka1, ka2 = ka.chunk(2, dim=-1)
+        out_q.append(torch.cat([qa1 * ca - qa2 * sa, qa1 * sa + qa2 * ca], dim=-1))
+        out_k.append(torch.cat([ka1 * ca - ka2 * sa, ka1 * sa + ka2 * ca], dim=-1))
+        off += chunk
+    return torch.cat(out_q, dim=-1), torch.cat(out_k, dim=-1)
+
+
 def apply_rope_4d(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -61,7 +127,7 @@ def apply_rope_4d(
     *,
     theta: float = 10000.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Rotate ``q``/``k`` by the 4-axis position ``pos``.
+    """Rotate ``q``/``k`` by the 4-axis position ``pos`` (even channel split).
 
     Parameters
     ----------
@@ -73,8 +139,6 @@ def apply_rope_4d(
     -------
     (q_rot, k_rot), same shapes as the inputs.
     """
-    if q.shape != k.shape:
-        raise ValueError(f'q/k shape mismatch: {tuple(q.shape)} vs {tuple(k.shape)}')
     if q.dim() != 4:
         raise ValueError(f'expected (B,H,N,Dh), got {tuple(q.shape)}')
     n_axes = int(pos.shape[-1])
@@ -83,35 +147,9 @@ def apply_rope_4d(
         raise ValueError(f'head_dim {dh} not divisible by {n_axes} axes')
     chunk = dh // n_axes
     if chunk % 2:
-        raise ValueError(f'rope chunk {chunk} must be even (head_dim {dh}, {n_axes} axes)')
-
-    # accept pos of shape (N, A) or (B, N, A)
-    pos_b = pos.to(torch.float32)
-    if pos_b.dim() == 2:
-        pos_b = pos_b.unsqueeze(0)
-    if pos_b.dim() != 3 or pos_b.shape[1] != q.shape[2]:
-        raise ValueError(f'pos must be (N,{n_axes}) or (B,N,{n_axes}), got {tuple(pos.shape)} '
-                         f'for {q.shape[2]} tokens')
-
-    freqs = rope_frequencies(chunk, theta=theta, dtype=torch.float32).to(pos_b.device)  # (chunk/2,)
-    angles = pos_b.unsqueeze(-1) * freqs.view(1, 1, 1, -1)   # (B, N, A, chunk/2)
-    # Keep the rotation in the q/k dtype: under bf16 autocast q/k are bf16, and
-    # returning fp32 from here makes SDPA raise "Expected query, key, and value
-    # to have the same dtype".
-    cos = angles.cos().to(q.dtype)
-    sin = angles.sin().to(q.dtype)
-
-    out_q, out_k = [], []
-    for a in range(n_axes):
-        sl = slice(a * chunk, (a + 1) * chunk)
-        ca = cos[:, :, a, :].unsqueeze(1)   # (B,1,N,chunk/2) -> broadcast over heads
-        sa = sin[:, :, a, :].unsqueeze(1)
-        qa, ka = q[..., sl], k[..., sl]
-        qa1, qa2 = qa.chunk(2, dim=-1)
-        ka1, ka2 = ka.chunk(2, dim=-1)
-        out_q.append(torch.cat([qa1 * ca - qa2 * sa, qa1 * sa + qa2 * ca], dim=-1))
-        out_k.append(torch.cat([ka1 * ca - ka2 * sa, ka1 * sa + ka2 * ca], dim=-1))
-    return torch.cat(out_q, dim=-1), torch.cat(out_k, dim=-1)
+        raise ValueError(f'rope chunk {chunk} must be even (head_dim {dh}, '
+                         f'{n_axes} axes)')
+    return apply_rope_nd(q, k, pos, [chunk] * n_axes, theta=theta)
 
 
 class RoPE4D(nn.Module):

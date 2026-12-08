@@ -21,6 +21,9 @@ checkpoints/
 *.log
 *.json.tmp
 runs/
+# eval.py / scripts 的输出目录
+eval/
+logs/
 
 # --- editors / OS ---
 .vscode/

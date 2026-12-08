@@ -1,9 +1,11 @@
-# 实验计划与两个「暂不实现」的设计
+# 实验计划与两个设计（B 已实现，C 暂不实现）
 
-> 本文档有两部分：
-> **§1–3** 是**现在就要跑**的实验（当前架构，不含任何 B/C 改动）；
-> **§4–5** 是**完整保留、暂时不实现**的两个设计（B 因式分解注意力、C 同位置 bias），
-> 连同动机、公式、代价、触发条件一起记下来，等基线结果出来再决定要不要上。
+> 本文档有三部分：
+> **§1–3** 实现状态与**现在就要跑**的实验；
+> **§4** 设计 B（因式分解注意力）—— **✅ 已实现并测试通过**
+> （`attn_layout: factored`，A/B 脚本 `scripts/run_layout_ab.sh`，
+> 单元测试 `src/tests/test_factored.py`）；
+> **§5** 设计 C（同位置 bias）—— **仍然暂不实现**，动机/公式/代价先记下来。
 
 ---
 
@@ -12,6 +14,8 @@
 | 模块 | 状态 |
 |---|---|
 | 4D 分数 RoPE（时间/空间四轴，小数位置） | ✅ 有测试 |
+| **设计 B：因式分解时空注意力** | ✅ **已实现**（`attn_layout: factored`），30 项测试 |
+| **VolDiT-XS 预训练 blocks 初始化** | ✅ 已实现（`init_from`），60 张量 0 mismatch |
 | ConvStem(/16) + DiT(adaLN-Zero) + ConvHead | ✅ 有测试 |
 | attention 走 `F.scaled_dot_product_attention` | ✅ 与手写版数值一致 |
 | ICC 序列（历史 + 状态拼一条） | ✅ |
@@ -21,8 +25,8 @@
 | 分割辅助（dice） | ✅ 已实现，默认关 |
 | 变长历史 + `vol_mask` + `−inf` mask | ✅ 修正 collate 合约 |
 | 指标：change_corr / win_rate / Δτ-response | ✅ 恒等预测器分别为 0 / 0 / 0 |
-| 训练循环：NaN 守卫、nan-aware 验证、原子 checkpoint | ✅ |
-| 四套自测 | ✅ 全过 |
+| 训练循环：NaN 守卫、nan-aware 验证、原子 checkpoint、resume、早停 | ✅ |
+| 自测 | ✅ **9 套全过** |
 
 ### 审计修复摘要（三轮并行审计）
 
@@ -34,7 +38,7 @@
 
 ---
 
-## 2. 现在要跑的实验（**不含 B/C**）
+## 2. 现在要跑的实验
 
 ### 组件链路（已接通并测试）
 
@@ -139,7 +143,7 @@ python src/eval.py --config configs/lumiere.yaml \
 
 ---
 
-## 3. 为什么先不加 B / C
+## 3. 为什么 B / C 的顺序这么排
 
 两个设计都是**为了让模型更容易发现"同位置跨时间"这条关系**。但：
 
@@ -165,9 +169,27 @@ python src/eval.py --config configs/lumiere.yaml \
 
 ---
 
-## 4. 设计 B：因式分解注意力（TimeSformer 式）—— **暂不实现**
+## 4. 设计 B：因式分解注意力（TimeSformer 式）—— **✅ 已实现**
 
-> ### ⚠️ 2026-12-08 更新：B 已不再新颖
+> ### 状态（2026-12-08）
+>
+> **代码已落地并测试通过**：`ICC3DDiT(attn_layout='factored')`，
+> 配置 `configs/lumiere.yaml: attn_layout: full|factored`，
+> 单元测试 `src/tests/test_factored.py`（30 项），
+> A/B 脚本 `bash scripts/run_layout_ab.sh`。
+>
+> ### 关键实测数字（`probes/param_table.py`）
+>
+> | 项 | full | factored |
+> |---|---|---|
+> | 注意力对数（V=6, N=144）| 1,016,064 | **152,208**（6.7× 少）|
+> | 每块参数 | 18d² | 25.1d²（**+38.9%**）|
+> | L6/d256 总量 | 11.66M | 14.43M（+24%）|
+> | L6/d384 总量 | 22.67M | 28.88M（+27%）|
+> | **时间轴 RoPE 频率对** | **8** | **32**（4×）|
+> | patch=8 时注意力对数 | 65.0M | **9.35M**（7.0× 少）|
+>
+> ### ⚠️ B 已不再新颖
 >
 > **ProgFormer**（arXiv 2607.27537，2026-07，CC BY 4.0）已经把这件事做完了：
 >
@@ -179,15 +201,38 @@ python src/eval.py --config configs/lumiere.yaml \
 > 而且**同位置是结构保证的**（同一个 patch 索引 n）—— 比 B 的设计更彻底。
 > 它的消融还证明这很关键：`w/o Coarse 7.23`、`w/o Fine 24.79`。
 >
-> **⇒ 如果我们做 B，必须引用 ProgFormer 并说明 delta。**
+> **⇒ 写 B 必须引用 ProgFormer 并说明 delta。**
 > **⇒ 相对的，设计 C（可学 bias）反而更好讲故事**：它是"软先验"，
 > 与 ProgFormer 的"硬因式分解"形成对照，而且能回答"这个先验到底该不该硬编码"。
 > 详见 `docs/PRETRAINED_WANTED.md` §11。
+
+### 实现要点（实际落地的版本）
+
+```python
+# src/methods/fm_utils/rope.py
+apply_rope_nd(q, k, pos, chunks)   # 新增：显式按轴分块；4d 变成它的等分特例
+apply_rope_4d(q, k, pos)           # 保留，等价于 chunks=[dh/n_axes]*n_axes
+
+# src/methods/fm_utils/dit3d.py
+space_chunks(dh)                   # dh=64 -> (32, 16, 16)
+FactoredDiTBlock                   # 时间 MHSA + 空间 MHSA + MLP，adaLN 输出 9 向量
+ICC3DDiT(attn_layout='full'|'factored')
+```
+
+**时间轴的 Mask**：padding 体积在时间注意力里作为 key 被 mask 掉，
+所以它们的**内容**不可能影响真实 token。空间注意力不需要 mask
+（每个体积只在自己内部做注意力，padding 体积的输出被丢弃）。
+
+**与预训练的兼容**：VolDiT 是纯空间 DiT，加载进 factored 时它的注意力映射到
+`attn_s`，**时间分支保持随机初始化、其 adaLN 门控设为 0**
+⇒ 初始化时该块等价于"空间注意力 + MLP"，即 VolDiT 的行为；训练时再打开时间门控。
+这一条已在 `test_factored.py` 里钉住（`time.gate` 恰好为 0，`space.gate` 非 0）。
 
 ### 动机
 
 现在时间与空间被压进同一个 4D 位置编码，模型要在 1008 个 key 里自己发现
 "同一个 (d,h,w)、不同 t" 的 token 该多看一眼。**没有任何结构保证它这么做。**
+（实测：未训练时这条关系只有 **1.03×** 均匀。）
 
 ### 结构
 
@@ -198,20 +243,23 @@ B：     两个轴分开做
           空间轴：对每个体积 v，在 144 个位置间做 attention
 ```
 
-### 数据布局
+### 数据布局（实际实现）
 
 ```python
-z = cat([z_hist, z_tau], dim=1)          # (B, V+1, 144, d)  不再 flatten
+z4 = cat([z_hist, z_tau], dim=1)      # (B, V+1, N, d)  保留 4D 视图，不 flatten
 
-# 时间轴
-h = z.permute(0, 2, 1, 3).reshape(B * 144, V + 1, d)
-h = attn_time(h, pos_t)                   # pos_t: (V+1,) 只需要 1 维位置
-h = h.reshape(B, 144, V + 1, d).permute(0, 2, 1, 3)
+# 时间轴：N 并进 batch，序列维是 (V+1)
+h = z4.permute(0, 2, 1, 3).reshape(B * N, V + 1, d)
+h = attn_t(h, pos_t, vol_mask)        # pos_t: (B,V+1,1)；mask 广播成 (B*N, V+1)
+h = h.reshape(B, N, V + 1, d).permute(0, 2, 1, 3)
+z4 = z4 + gate_t * h
 
-# 空间轴
-h = z.reshape(B * (V + 1), 144, d)
-h = attn_space(h, pos_s)                  # pos_s: (144, 3) 用 (d,h,w)
-h = h.reshape(B, V + 1, 144, d)
+# 空间轴：(V+1) 并进 batch，序列维是 N
+h = z4.reshape(B * (V + 1), N, d)
+h = attn_s(h, pos_s)                  # pos_s: (N, 3) 用 (d,h,w)；不需要 mask
+z4 = z4 + gate_s * h.reshape(B, V + 1, N, d)
+
+z4 = z4 + gate_mlp * mlp(z4)
 ```
 
 ### 附带的好处：RoPE 分辨率
@@ -223,34 +271,39 @@ h = h.reshape(B, V + 1, 144, d)
 | B 的空间轴 | 3 轴 | 32/16/16 | 16/8/8 |
 
 **时间的频率分辨率提高 4 倍**，直接对着"短跨度分辨力不足"的病。
-需要把 `apply_rope_4d` 泛化成 `apply_rope_nd(q, k, pos, chunks)`。
+已通过 `apply_rope_nd(q, k, pos, chunks)` 实现；`apply_rope_4d` 现在是它的等分特例
+（`test_factored.py` 里钉住了"等分时两者逐位相同"）。
 
-### 代价（实测估算）
+### 代价（实测）
 
-| 项 | 全连接 | 因式分解 |
-|---|---|---|
-| 注意力对数 | 1,016,064 | **152,208**（6.7× 少）|
-| qkv 投影 MAC | 446 M | 892 M（两套）|
-| 分数计算 MAC | 390 M | 58 M |
-| **单层总 MAC** | ~1.38 G | ~1.31 G（**基本持平**）|
-| 参数 | 18d²/块 | 22–25d²/块（**+20~40%**）|
+| 项 | 全连接 | 因式分解 | 验证 |
+|---|---|---|---|
+| 注意力对数 | 1,016,064 | **152,208** | ✅ 6.7× 少 |
+| qkv 投影 MAC | 446 M | 892 M（两套）| ✅ |
+| 分数计算 MAC | 390 M | 58 M | ✅ |
+| **单层总 MAC** | ~1.38 G | ~1.31 G | ✅ 基本持平 |
+| 参数 | 18d²/块 | **25.1d²/块** | ✅ **+38.9%/块** |
 
-**在 patch=16 下几乎不省算力**（投影主导）；但在 `patch=8` 时分数项变成 25 G，
-因式分解省 **5.4×**，那时它是唯一可行的长序列方案。
+**在 patch=16 下几乎不省算力**（投影主导）；但在 `patch=8` 时
+注意力对数从 65.0M 降到 9.35M（**7.0× 少**），那时它是唯一可行的长序列方案。
 
-### 实现要点
+### 触发条件（**三条都已满足，因此已实现**）
 
-1. `apply_rope_nd(q, k, pos, chunks=[64])` / `chunks=[32,16,16]`
-2. 时间轴的 mask 形状变成 `(B, 144, V+1)`，`RoPEAttention` 需接受这种形状
-3. 空间轴不需要 mask
-4. 每个 block 两套 `norm + qkv + proj`，adaLN 输出 9 个向量（或共享）
-5. **必须保留 `attn_impl='manual'` 分支做数值对照**
+- ✅ 结构上没有任何保证会让模型形成"同位置跨时间"（实测 1.03× 均匀）；
+- ✅ 结合 400 样本量，靠训练学出来的可能性低（三个地板里的 ①）；
+- ✅ `patch=8` 时它是唯一可行方案（65.0M → 9.35M）。
 
-### 触发条件（只满足其一才做）
+### A/B 怎么跑
 
-- E1 结果显示 `depth≥8` 明显优于 `depth=4/6`（说明需要更多层来间接实现跨时间比较）；
-- 或者注意力可视化显示模型**根本没有**形成"同位置跨时间"的模式；
-- 或者决定要上 `patch=8`。
+```bash
+export DATASET_LOCATION=/home/w/llc/WM_CRONOS/data/lumiere_reg
+bash scripts/run_layout_ab.sh                    # L6/d256 两种 layout
+WIDTH=384 HEADS=6 bash scripts/run_layout_ab.sh  # L6/d384
+```
+
+判据：`change_corr_roi`（**同时看 `mean` 基线**，它本来就有 ~0.37）。
+另外值得单独看：**训练后重跑注意力分解**，看"跨时间·同位置"从 0.54% 变成多少——
+如果 factored 组显著更高，就说明"结构确实在引导对齐"，这本身就是一个可写的结论。
 
 ---
 
@@ -348,17 +401,32 @@ def build_hist_same_pos_mask(grid, n_vol, device, dtype):
 ## 6. 决策树
 
 ```
-E1 阶段 1（6 组容量）
-├─ change_corr_roi > 0.2        → 架构方向对：进 E2（hinge），再做 patch/正则
-├─ 0 < change_corr_roi < 0.2    → 在学但不够：
-│                                 ① 先做 E2（hinge，最便宜）
-│                                 ② 若 hinge 无效 → 上 §5 设计 C（35 行，先验证假设）
-│                                 ③ 若 C 也无效 → 上 §4 设计 B 或 patch=8
-└─ ≈ 0（且验证集非 NaN）       → 不是容量问题：
-                                  ① 查数据/源：跑 4 个 source_mode 对照
-                                  ② 查损失：σ>0 / hinge / dice
-                                  ③ 都不行 → 回到"历史进条件"这个大前提本身
+E0 链路验证（9 套测试 + --smoke）
+└─ 任一失败 → 先修，不要跑训练
+
+A/B-1  从零训练，两条 arm（scripts/run_scratch.sh）
+       d384（22.67M） vs d256（11.66M），判据 change_corr_roi
+├─ d256 明显更好            → 确认过拟合，后续全用 11M 档
+└─ 两者都 ≈ 0（且非 NaN）   → 注意力地板成立，进 A/B-2
+
+A/B-2  layout A/B（scripts/run_layout_ab.sh）
+       full vs factored，判据 change_corr_roi
+├─ factored 明显更好        → 结构先验有效 → 再叠 C（软先验）做对照
+├─ 两者都 ≈ 0               → 结构先验不够，问题在损失/数据：
+│                              ① 合成预训练（抬损失地板）
+│                              ② source_mode 四模式对照
+│                              ③ 检查 seg 与 target 对齐（看 empty_roi 比例）
+└─ factored 更差            → 400 样本撑不住 +24~27% 参数
+                                → 回到 d256 + C 的软先验
+
+A/B-3  预训练（init_from=<voldit>）
+├─ 明显更好 → 可以正当说"ICC + 预训练 3D DiT 底座"
+└─ 无差别   → 17M 肺 CT DiT 提供不了 in-context 能力
+              → 定位改为 token-level conditioning
 ```
+
+**每一档都能单独写进论文**：A/B-2 回答"硬结构先验值不值"，
+A/B-3 回答"预训练底座有没有用"——两个都是审稿人会问的问题。
 
 ---
 
@@ -372,14 +440,32 @@ export PYTHONIOENCODING=utf-8
 
 tmux new -s icc
 
-# 测试
-python src/tests/test_pairs.py
+# 九套自测
+for t in test_pipeline test_review_fixes test_pretrained test_factored \
+         test_baselines test_pairs test_fixes test_attention test_icc_flow; do
+  python "src/tests/$t.py" || { echo "FAILED: $t"; break; }
+done
 
-# 单组训练
+# A/B-1：从零训练，d384 vs d256
+bash scripts/run_scratch.sh
+
+# A/B-2：layout A/B，full vs factored
+bash scripts/run_layout_ab.sh
+
+# A/B-3：VolDiT-XS 预训练初始化
+python src/train.py --config configs/lumiere.yaml \
+  --override "init_from=/path/voldit_xs_luna.pth" --out checkpoints/voldit
+
+# 单组 + 评估
 python src/train.py --config configs/lumiere.yaml --out checkpoints/baseline
+python src/eval.py --config configs/lumiere.yaml \
+  --ckpt checkpoints/baseline/best.pt --split tst
 
-# 阶段 1
+# 阶段 1 容量搜索
 bash scripts/hpo_stage1.sh 0 2>&1 | tee hpo_stage1.log
+
+# 参数量表（含 factored 对照）
+python probes/param_table.py
 ```
 
 `--override` 支持 `key=value` 逗号分隔；列表用分号：`enc_channels=[32;64;128;256]`。

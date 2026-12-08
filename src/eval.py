@@ -79,6 +79,7 @@ def build_model(cfg: dict) -> ICCFlow:
         hinge_w=float(cfg.get('identity_hinge_w', 0.0)),
         seg_w=float(cfg.get('seg_aux_w', 0.0)),
         n_infer_steps=int(cfg.get('n_infer_steps', 50)),
+        attn_layout=str(cfg.get('attn_layout', 'full')),
     )
 
 
@@ -177,10 +178,14 @@ def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
     summary['width'] = int(getattr(net, 'dim', 0))
     summary['patch'] = int(getattr(net, 'patch', 0))
     summary['tokens_per_vol'] = int(getattr(net, 'n_tokens', 0))
-    summary['depth'] = len(getattr(net, 'blocks', []))
-    heads = getattr(net, 'blocks', None)
-    if heads:
-        summary['heads'] = int(getattr(heads[0].attn, 'heads', 0))
+    blocks = list(getattr(net, 'blocks', []))
+    summary['depth'] = len(blocks)
+    layout = str(getattr(net, 'attn_layout', 'full'))
+    summary['attn_layout'] = layout
+    if blocks:
+        # 'full' -> DiTBlock.attn ; 'factored' (design B) -> attn_s / attn_t
+        attn = getattr(blocks[0], 'attn', None) or getattr(blocks[0], 'attn_s', None)
+        summary['heads'] = int(getattr(attn, 'heads', 0)) if attn is not None else 0
     return summary, rows
 
 

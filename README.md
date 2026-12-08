@@ -19,13 +19,29 @@
 差别不是工程细节：CRONOS 的星形结构让 7/8 通道常是同一张图，本质上在教模型"复制输入"；
 我们的实现里只有**一条**传输路径，没有可平均的东西。
 
+## 两种注意力布局（`attn_layout`）
+
+| | `full`（默认）| `factored`（设计 B）|
+|---|---|---|
+| 注意力 | 一次全局，序列 `(V+1)×144` | 时间轴 `V+1` + 空间轴 `144` 分开做 |
+| 对齐先验 | 无（靠学）| **同位置跨时间是结构保证** |
+| 注意力对数 | 1,016,064 | **152,208**（6.7× 少）|
+| 每块参数 | 18d² | 25.1d²（+38.9%）|
+| 时间轴 RoPE | 8 个频率对 | **32 个**（4×）|
+
+```bash
+bash scripts/run_layout_ab.sh        # full vs factored 的 A/B
+```
+
 ## 快速开始
 
 ```bash
 pip install -r requirements.txt
 
-# 1) 自测（CPU，不需要数据）—— 七套全过
+# 1) 自测（CPU，不需要数据）—— 九套全过
 python src/tests/test_pipeline.py       # 端到端：合成数据 → 训练 → 评估 → 基线
+python src/tests/test_factored.py       # 设计 B：等价性 / 掩码 / 因式分解语义
+python src/tests/test_pretrained.py     # VolDiT-XS blocks 加载
 python src/tests/test_review_fixes.py   # 审查回归（resume / GradScaler / grad_accum）
 python src/tests/test_baselines.py      # LCI / mean / linear 边界
 python src/tests/test_pairs.py          # 数据契约（collate / anchor / load_split）
@@ -33,7 +49,7 @@ python src/tests/test_fixes.py          # τ 尺度 / stochastic depth / θ / ma
 python src/tests/test_attention.py      # SDPA vs 手写 等价
 python src/tests/test_icc_flow.py       # 源 / 损失 / 采样 / σ
 
-# 2) 参数量表（对照 CRONOS 的 7.8M）
+# 2) 参数量表（对照 CRONOS 的 7.8M，含 factored）
 python probes/param_table.py
 
 # 3) 合成数据跑通整条链路
@@ -47,7 +63,13 @@ python src/train.py --config configs/lumiere.yaml --out checkpoints/run
 python src/eval.py --config configs/lumiere.yaml \
   --ckpt checkpoints/run/best.pt --split tst --out eval/tst
 
-# 6) 超参搜索阶段 1（6 组容量）
+# 6) 三组 A/B
+bash scripts/run_scratch.sh          # 从零：d384 vs d256
+bash scripts/run_layout_ab.sh        # 注意力布局：full vs factored
+python src/train.py --config configs/lumiere.yaml \
+  --override "init_from=/path/voldit_xs_luna.pth" --out checkpoints/voldit
+
+# 7) 超参搜索阶段 1（6 组容量）
 bash scripts/hpo_stage1.sh 0
 ```
 
@@ -69,28 +91,35 @@ bash scripts/hpo_stage1.sh 0
 configs/            训练配置
 docs/
   DESIGN.md         架构与超参取值理由（每条带出处）
-  EXPERIMENT_PLAN.md 实验阶梯 + 两个暂不实现的设计（B/C）
+  EXPERIMENT_PLAN.md 实验阶梯 + 设计 B（已实现）/ C（未实现）
+  PRETRAINED_WANTED.md 预训练权重选型规格 + VolDiT 实测结论
   HPO_PLAN.md       超参搜索计划
 probes/
-  param_table.py    各配置的参数量 / token 数
+  param_table.py    各配置的参数量 / token 数 / 注意力对数（全/因式分解）
 scripts/
   hpo_stage1.sh     阶段 1 容量搜索（fail-fast）
+  run_scratch.sh    从零训练对照（d384 vs d256）
+  run_layout_ab.sh  layout A/B（full vs factored）
+  compare_arms.py   多个 summary.json 拼成一张对照表
 src/
   data_loaders/
     lumiere_pairs.py    变长历史 + 真实周数 + all-pairs + e(dt) 表
   methods/
     icc_flow.py         源构造 + ICC + ODE + 掩码损失 + hinge/seg
     fm_utils/
-      dit3d.py          卷积编码器 + DiT 块 + 卷积解码器
-      rope.py           4D 分数 RoPE（时间/D/H/W）
+      dit3d.py          卷积编解码 + DiTBlock / FactoredDiTBlock
+      rope.py           4D 分数 RoPE + apply_rope_nd（按轴分块）
   utils/
     baselines.py        LCI / mean / linear 三个基线
     metrics.py          change-correlation / win-rate / Δτ-response
+    pretrained.py       VolDiT-XS blocks 加载器
     ema.py
-  train.py             训练（bf16 / 梯度累积 / resume / 早停）
+  train.py             训练（bf16 / 梯度累积 / resume / 早停 / init_from）
   eval.py              测试集评估 + 基线对照 + Δτ 扫描
   tests/
     test_pipeline.py      端到端（含 eval.py）
+    test_factored.py      设计 B：等价性 / 掩码 / 因式分解语义
+    test_pretrained.py    VolDiT-XS blocks 加载
     test_review_fixes.py  独立审查回归
     test_baselines.py     LCI / mean / linear 边界
     test_pairs.py         数据契约
@@ -106,6 +135,7 @@ src/
 - **源 = 间隔加权平均**（BioFlow Eq.4），而不是最后一帧：加权平均**打破"复制最后一帧"的捷径**。
 - **不用 L1**：编辑起点 + 逐体素 L1 的精确最优解是 `v≡0`。
 - **不用 NRMSE 选点**：恒等预测器在 NRMSE 上得分很好；用 **change-correlation** 选。
+- **默认 full 布局**：factored（设计 B）参数 +24~27%，只在确认"注意力地板"是瓶颈后再开。
 
 ## 指标
 

@@ -54,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
         s = j.get('summary', j)
         arm = p.name
         row = {'arm': arm,
+               'params': s.get('params'),
+               'layout': s.get('attn_layout', '?'),
                'nrmse_anchor_roi': get(s, 'nrmse', 'lci', 'roi'),
                'n_cases': s.get('n_cases'),
                'empty_roi': s.get('n_empty_roi')}
@@ -65,20 +67,21 @@ def main(argv: list[str] | None = None) -> int:
     # ---------------------------------------------------------------- 主表
     print(f'主指标 = {args.metric} ({args.scope})    '
           f'恒等预测器(lci) 的 change_corr 恰为 0')
-    print('-' * 96)
-    hdr = (f'{"arm":<26}{"params":>11}{"nrmse_lci":>11}'
+    print('-' * 110)
+    hdr = (f'{"arm":<24}{"layout":>10}{"params":>13}{"nrmse_lci":>11}'
            + ''.join(f'{m:>11}' for m in METHODS))
     print(hdr)
-    print('-' * 96)
+    print('-' * 110)
     for r in rows:
         params = r.get('params')
         pstr = f'{params:,}' if isinstance(params, int) else '-'
-        line = f'{r["arm"]:<26}{pstr:>11}{r["nrmse_anchor_roi"]:>11.4f}'
+        line = (f'{r["arm"]:<24}{str(r.get("layout", "?")):>10}{pstr:>13}'
+                f'{r["nrmse_anchor_roi"]:>11.4f}')
         for m in METHODS:
             v = r[m]
             line += f'{v:>11.4f}' if v == v else f'{"n/a":>11}'
         print(line)
-    print('-' * 96)
+    print('-' * 110)
 
     # ---------------------------------------------------------------- 判读
     print('\n判读（相对 LCI 地板）:')
@@ -93,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         d_mean = model - mean
         beat = '✅' if d_lci > 0 else '❌'
         beat_mean = '✅' if d_mean > 0 else '❌'
-        print(f'  {r["arm"]:<26} model={model:+.4f}  '
+        print(f'  {r["arm"]:<24} model={model:+.4f}  '
               f'vs lci {beat} {d_lci:+.4f}   vs mean {beat_mean} {d_mean:+.4f}')
 
     print('\n注意：`mean` 基线在 LUMIERE 上的 Δ-Pearson 本来就有约 0.37；'

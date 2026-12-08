@@ -1,4 +1,4 @@
-"""ICC-3D-DiT: conv patch encoder + diffusion-transformer blocks + conv decoder.
+﻿"""ICC-3D-DiT: conv patch encoder + diffusion-transformer blocks + conv decoder.
 
 This is the backbone of ICC-WM.  It is a **hybrid** DiT in the sense that the
 volume <-> token conversion is done by convolutions, while every token-to-token
@@ -30,7 +30,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .rope import RoPE4D, apply_rope_4d, build_positions
+from .rope import RoPE4D, apply_rope_4d, apply_rope_nd, build_positions
 
 
 # --------------------------------------------------------------------- helpers
@@ -186,7 +186,8 @@ class RoPEAttention(nn.Module):
     IMPLS = ('sdpa', 'manual')
 
     def __init__(self, dim: int, heads: int, dropout: float = 0.0,
-                 attn_impl: str = 'sdpa', theta: float = 10000.0):
+                 attn_impl: str = 'sdpa', theta: float = 10000.0,
+                 chunks: Sequence[int] | None = None):
         super().__init__()
         if dim % heads:
             raise ValueError(f'dim {dim} not divisible by heads {heads}')
@@ -199,13 +200,25 @@ class RoPEAttention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=True)
         self.dropout = dropout
         self.attn_impl = attn_impl
+        # ``chunks`` pins the per-axis channel split.  ``None`` keeps the
+        # original behaviour: split ``head_dim`` evenly over ``pos.shape[-1]``
+        # axes at forward time (the 4D-merged layout).
+        self.chunks = None if chunks is None else tuple(int(c) for c in chunks)
+        if self.chunks is not None:
+            if sum(self.chunks) != self.dh:
+                raise ValueError(f'chunks {self.chunks} do not sum to head_dim {self.dh}')
+            if any(c % 2 for c in self.chunks):
+                raise ValueError(f'every chunk must be even, got {self.chunks}')
 
     def forward(self, x: torch.Tensor, pos: torch.Tensor,
                 key_mask: torch.Tensor | None = None) -> torch.Tensor:
         b, n, c = x.shape
         qkv = self.qkv(x).reshape(b, n, 3, self.heads, self.dh).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
-        q, k = apply_rope_4d(q, k, pos, theta=self.theta)
+        if self.chunks is None:
+            q, k = apply_rope_4d(q, k, pos, theta=self.theta)
+        else:
+            q, k = apply_rope_nd(q, k, pos, self.chunks, theta=self.theta)
 
         # (B,N) bool -> (B,1,1,N); SDPA/`masked_fill` both read True as "keep".
         # Passing it broadcast instead of expanded is what lets flash skip the
@@ -267,7 +280,120 @@ class DiTBlock(nn.Module):
         return x + g2.unsqueeze(1) * stochastic_depth(h, self.drop_path, self.training)
 
 
+def space_chunks(dh: int) -> tuple[int, int, int]:
+    """Channel split for the spatial axes ``(d, h, w)`` of factored attention.
+
+    ``dh=64`` -> ``(32, 16, 16)``: depth gets half (it is the axis most likely to
+    carry anatomy), height and width a quarter each.  Chosen so the temporal
+    branch can take the *whole* head (``[64]`` = 32 frequency pairs, 4x the 8
+    pairs the 4D-merged layout gives time).
+    """
+    if dh % 4:
+        raise ValueError(f'head_dim {dh} must be divisible by 4 for the (32,16,16) '
+                         f'space split')
+    q = dh // 4
+    if q % 2:
+        raise ValueError(f'head_dim {dh} -> chunk {q} is odd; need even chunks')
+    return (2 * q, q, q)
+
+
+class FactoredDiTBlock(nn.Module):
+    """Factorized space-time block (design B, TimeSformer-style).
+
+    One global attention over ``(V+1)*N`` tokens becomes two:
+
+    * **time**  -- per spatial position, attend across the ``V+1`` volumes.
+      Sequence length ``V+1``; 1 RoPE axis (``t``) using the whole head,
+      so ``head_dim=64`` gives 32 frequency pairs instead of 8.
+    * **space** -- per volume, attend across the ``N`` positions.
+      Sequence length ``N``; 3 RoPE axes ``(d,h,w)`` with chunks ``(32,16,16)``.
+
+    Why this is not just an efficiency trick
+    ----------------------------------------
+    The time axis makes "same spatial position, different visit" a first-class
+    relation *structurally*: those tokens are the only ones in each other's
+    time-attention sequence.  The global layout has to discover that pairing
+    from 1008 keys -- and an untrained network weights it at 1.03x uniform.
+
+    Masking
+    -------
+    Padded volumes are masked out of the **time** attention as keys, so they can
+    never influence a real token.  The space attention needs no mask: each
+    padded volume only attends within itself, and its output is discarded.
+
+    adaLN
+    -----
+    Nine vectors ``(shift, scale, gate)`` for ``time / space / mlp``.  The time
+    gate is what lets a checkpoint pretrained on a purely spatial model load
+    here and start as a spatial-only block (gate = 0 -> the time branch
+    contributes nothing at initialisation).
+    """
+
+    def __init__(self, dim: int, heads: int, mlp_ratio: float = 4.0,
+                 dropout: float = 0.0, drop_path: float = 0.0,
+                 attn_impl: str = 'sdpa', theta: float = 10000.0):
+        super().__init__()
+        dh = dim // heads
+        self.dh = dh
+        self.time_chunks = (dh,)
+        self.space_chunks = space_chunks(dh)
+        self.norm_t = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+        self.attn_t = RoPEAttention(dim, heads, dropout=dropout,
+                                    attn_impl=attn_impl, theta=theta,
+                                    chunks=self.time_chunks)
+        self.norm_s = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+        self.attn_s = RoPEAttention(dim, heads, dropout=dropout,
+                                    attn_impl=attn_impl, theta=theta,
+                                    chunks=self.space_chunks)
+        self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+        self.mlp = Mlp(dim, int(dim * mlp_ratio), dropout=dropout)
+        self.adaLN = nn.Sequential(nn.SiLU(), nn.Linear(dim, 9 * dim))
+        nn.init.zeros_(self.adaLN[-1].weight)
+        nn.init.zeros_(self.adaLN[-1].bias)
+        self.drop_path = float(drop_path)
+
+    def forward(self, z: torch.Tensor, cond: torch.Tensor,
+                pos_t: torch.Tensor, pos_s: torch.Tensor,
+                vol_mask: torch.Tensor) -> torch.Tensor:
+        """z: (B, V+1, N, d); pos_t: (B, V+1, 1); pos_s: (N, 3); vol_mask: (B, V+1)."""
+        b, nv, n, _ = z.shape
+        dev = z.device
+
+        (st, sct, gt, ss, scs, gs, sm, scm, gm) = self.adaLN(cond).chunk(9, dim=-1)
+
+        def mc(t):        # modulate() appends a dim itself: (B,d) -> (B,1,1,d)
+            return t[:, None, :]
+
+        def gc(t):        # gate multiplies the residual directly: (B,d) -> (B,1,1,d)
+            return t[:, None, None, :]
+
+        # ---------------------------------------------------------- time axis
+        h = modulate(self.norm_t(z), mc(st), mc(sct))             # (B,V+1,N,d)
+        h = h.permute(0, 2, 1, 3).reshape(b * n, nv, z.shape[-1])
+        # the time of a volume is shared by all N positions
+        pt = pos_t.unsqueeze(1).expand(b, n, nv, 1).reshape(b * n, nv, 1)
+        m = vol_mask[:, None, :].expand(b, n, nv).reshape(b * n, nv)
+        h = self.attn_t(h, pt, m)                                 # (B*N,V+1,d)
+        h = h.reshape(b, n, nv, z.shape[-1]).permute(0, 2, 1, 3)  # (B,V+1,N,d)
+        z = z + gc(gt) * stochastic_depth(h, self.drop_path, self.training)
+
+        # --------------------------------------------------------- space axis
+        h = modulate(self.norm_s(z), mc(ss), mc(scs))
+        h = h.reshape(b * nv, n, z.shape[-1])
+        ps = pos_s.to(dev).unsqueeze(0).expand(b * nv, n, pos_s.shape[-1])
+        h = self.attn_s(h, ps, None)
+        h = h.reshape(b, nv, n, z.shape[-1])
+        z = z + gc(gs) * stochastic_depth(h, self.drop_path, self.training)
+
+        # ----------------------------------------------------------------- mlp
+        h = self.mlp(modulate(self.norm2(z), mc(sm), mc(scm)))
+        return z + gc(gm) * stochastic_depth(h, self.drop_path, self.training)
+
+
 # ------------------------------------------------------------------- full model
+ATTENTION_LAYOUTS = ('full', 'factored')
+
+
 class ICC3DDiT(nn.Module):
     """In-context conditioning velocity network for longitudinal 3D volumes.
 
@@ -300,6 +426,7 @@ class ICC3DDiT(nn.Module):
         theta: float = 10000.0,
         time_scale: float = 1000.0,
         attn_impl: str = 'sdpa',
+        attn_layout: str = 'full',
     ):
         super().__init__()
         self.in_shape = tuple(int(s) for s in in_shape)
@@ -330,8 +457,13 @@ class ICC3DDiT(nn.Module):
         self.t_embed = nn.Sequential(
             nn.Linear(width, 4 * width), nn.SiLU(), nn.Linear(4 * width, width)
         )
+        self.attn_layout = str(attn_layout)
+        if self.attn_layout not in ATTENTION_LAYOUTS:
+            raise ValueError(f'attn_layout must be one of {ATTENTION_LAYOUTS}, '
+                             f'got {attn_layout!r}')
+        block_cls = DiTBlock if self.attn_layout == 'full' else FactoredDiTBlock
         self.blocks = nn.ModuleList(
-            DiTBlock(width, heads, mlp_ratio, dropout, drop_path, attn_impl, theta)
+            block_cls(width, heads, mlp_ratio, dropout, drop_path, attn_impl, theta)
             for _ in range(depth)
         )
         self.norm_out = nn.LayerNorm(width, elementwise_affine=False, eps=1e-6)
@@ -366,16 +498,18 @@ class ICC3DDiT(nn.Module):
         flat = history.reshape(b * v, *history.shape[2:])
         z_hist = self.encode(flat).reshape(b, v, self.n_tokens, self.dim)
         z_tau = self.encode(x_tau).unsqueeze(1)                       # (B,1,N,d)
-        z = torch.cat([z_hist, z_tau], dim=1).reshape(b, (v + 1) * self.n_tokens, self.dim)
+        # keep the 4D (volume, position) view: the factored layout needs it, and
+        # the full layout flattens it below.
+        z4 = torch.cat([z_hist, z_tau], dim=1)                        # (B,V+1,N,d)
 
         # --- positions: (t, d, h, w); time is fractional
         if times.shape != (b, v + 1):
             raise ValueError(f'times must be {(b, v + 1)}, got {tuple(times.shape)}')
-        pos = build_positions(self.grid, times, dt0=self.dt0)          # (B, (V+1)N, 4)
+        pos = build_positions(self.grid, times, dt0=self.dt0)          # (B,(V+1)N,4)
 
         # --- token mask
         if vol_mask is None:
-            token_mask = None
+            vol_mask = torch.ones(b, v + 1, dtype=torch.bool, device=z4.device)
         else:
             if vol_mask.shape != (b, v + 1):
                 raise ValueError(f'vol_mask must be {(b, v + 1)}, got {tuple(vol_mask.shape)}')
@@ -385,10 +519,8 @@ class ICC3DDiT(nn.Module):
             vol_mask = vol_mask.bool()
             if not bool(vol_mask[:, -1].all()):
                 raise ValueError('vol_mask must mark the state slot (last column) as valid')
-            token_mask = vol_mask.unsqueeze(-1).expand(b, v + 1, self.n_tokens)
-            token_mask = token_mask.reshape(b, (v + 1) * self.n_tokens)
-            if not bool(token_mask.any(dim=1).all()):
-                raise ValueError('every sample needs at least one valid volume')
+        if not bool(vol_mask.any(dim=1).all()):
+            raise ValueError('every sample needs at least one valid volume')
 
         # --- adaLN conditioning from the *flow* time only.
         # tau is scaled before the sinusoid: raw tau in [0,1] gives angles
@@ -401,14 +533,25 @@ class ICC3DDiT(nn.Module):
         temb = temb.to(self.t_embed[0].weight.dtype)
         cond = self.t_embed(temb)
 
-        for blk in self.blocks:
-            z = blk(z, cond, pos, token_mask)
+        if self.attn_layout == 'full':
+            z = z4.reshape(b, (v + 1) * self.n_tokens, self.dim)
+            token_mask = vol_mask.unsqueeze(-1).expand(b, v + 1, self.n_tokens)
+            token_mask = token_mask.reshape(b, (v + 1) * self.n_tokens)
+            for blk in self.blocks:
+                z = blk(z, cond, pos, token_mask)
+            z_state = z[:, -self.n_tokens:]
+        else:
+            # positions: time is shared by all N positions of a volume; the
+            # spatial coordinate is shared by all volumes.
+            pos4 = pos.reshape(b, v + 1, self.n_tokens, pos.shape[-1])
+            pos_t = pos4[:, :, 0, 0:1]                     # (B, V+1, 1)
+            pos_s = pos4[0, 0, :, 1:]                      # (N, 3)
+            for blk in self.blocks:
+                z4 = blk(z4, cond, pos_t, pos_s, vol_mask)
+            z_state = z4[:, -1]                            # (B, N, d)
 
         shift, scale = self.adaLN_out(cond).chunk(2, dim=-1)
-        z = modulate(self.norm_out(z), shift, scale)
-
-        # --- only the state volume (last block of tokens) is decoded
-        z_state = z[:, -self.n_tokens:]
+        z_state = modulate(self.norm_out(z_state), shift, scale)
         return self.head(z_state)
 
 

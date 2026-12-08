@@ -59,6 +59,18 @@ _NAME_MAP = (
     ('adaLN_modulation.1', 'adaLN.1'),
 )
 
+# Factored layout: VolDiT is a *purely spatial* DiT (no temporal axis), so its
+# attention maps onto our SPACE attention.  The time branch stays at its random
+# init, and its adaLN gate is zero-initialised -- so at load time the block is
+# exactly "space attention + MLP", i.e. VolDiT's behaviour.  Training then opens
+# the time gate.
+_FACTORED_NAME_MAP = (
+    ('attn.qkv', 'attn_s.qkv'),
+    ('attn.proj', 'attn_s.proj'),
+    ('mlp.fc1', 'mlp.fc1'),
+    ('mlp.fc2', 'mlp.fc2'),
+)
+
 # 明确不搬的顶层键（用于报告，避免误以为是漏了）
 _SKIPPED_PREFIXES = ('pos_embed', 'x_embedder', 't_embedder', 'y_embedder',
                      'final_layer')
@@ -83,19 +95,30 @@ def _find_state_dict(ck: dict) -> dict:
     raise KeyError(f'no block weights found; top-level keys = {sorted(ck)[:20]}')
 
 
-def build_block_state_dict(src: dict, n_blocks: int,
-                           dim: int) -> tuple[dict, list[str]]:
-    """把 VolDiT 的 blocks 映射成我们 ``DiTBlock`` 的 state_dict。
+def build_block_state_dict(src: dict, n_blocks: int, dim: int,
+                           layout: str = 'full') -> tuple[dict, list[str]]:
+    """把 VolDiT 的 blocks 映射成我们 ``DiTBlock`` / ``FactoredDiTBlock`` 的 state_dict。
+
+    ``layout='full'``      -> ``attn`` 直接对上，adaLN 6 向量一一对应。
+    ``layout='factored'``  -> VolDiT 是无时间轴的空间 DiT，所以它的注意力
+                              映射到我们的 **space** 注意力；adaLN 从 6 向量
+                              扩展成 9 向量，其中 **time 那 3 个置零**
+                              （门控为 0 ⇒ 时间分支在初始化时完全不贡献 ⇒
+                              该 block 的行为等于 VolDiT 的空间 block）。
 
     Returns
     -------
     (mapped, problems) -- ``mapped`` 可直接传给 ``load_state_dict(strict=False)``；
-    ``problems`` 是形状不符 / 缺失的说明列表（空 = 完全兼容）。
+    ``problems`` 是缺失 / 形状不符的说明列表（空 = 完全兼容）。
     """
+    if layout not in ('full', 'factored'):
+        raise ValueError(f'layout must be full|factored, got {layout!r}')
     mapped: dict[str, torch.Tensor] = {}
     problems: list[str] = []
+    pairs = _NAME_MAP if layout == 'full' else _FACTORED_NAME_MAP
+
     for i in range(n_blocks):
-        for s, d in _NAME_MAP:
+        for s, d in pairs:
             for wb in ('weight', 'bias'):
                 src_key = f'blocks.{i}.{s}.{wb}'
                 dst_key = f'blocks.{i}.{d}.{wb}'
@@ -104,10 +127,33 @@ def build_block_state_dict(src: dict, n_blocks: int,
                     problems.append(f'missing in source: {src_key}')
                     continue
                 mapped[dst_key] = t
-    # 形状对齐性只能等到有目标 state_dict 时才知道，这里先做维度自检
-    for k, t in mapped.items():
-        if t.ndim == 2 and 'adaLN' not in k and k.endswith('weight'):
-            pass
+
+        # ---- adaLN
+        src_w = src.get(f'blocks.{i}.adaLN_modulation.1.weight')
+        src_b = src.get(f'blocks.{i}.adaLN_modulation.1.bias')
+        if src_w is None or src_b is None:
+            problems.append(f'missing in source: blocks.{i}.adaLN_modulation.1')
+            continue
+        if layout == 'full':
+            mapped[f'blocks.{i}.adaLN.1.weight'] = src_w
+            mapped[f'blocks.{i}.adaLN.1.bias'] = src_b
+        else:
+            # VolDiT order: [shift_attn, scale_attn, gate_attn,
+            #                shift_mlp,  scale_mlp,  gate_mlp]
+            # ours (factored): [t (3), s (3), mlp (3)]
+            # -> t = 0, s = vol[0:3], mlp = vol[3:6]
+            q = dim
+            if src_w.shape[0] != 6 * q:
+                problems.append(
+                    f'blocks.{i}.adaLN_modulation.1.weight has {src_w.shape[0]} rows, '
+                    f'expected {6 * q} for dim={q}')
+                continue
+            zeros_w = torch.zeros(3 * q, q, dtype=src_w.dtype)
+            zeros_b = torch.zeros(3 * q, dtype=src_b.dtype)
+            mapped[f'blocks.{i}.adaLN.1.weight'] = torch.cat(
+                [zeros_w, src_w[0:3 * q], src_w[3 * q:6 * q]], dim=0)
+            mapped[f'blocks.{i}.adaLN.1.bias'] = torch.cat(
+                [zeros_b, src_b[0:3 * q], src_b[3 * q:6 * q]], dim=0)
     return mapped, problems
 
 
@@ -130,11 +176,18 @@ def load_voldit_blocks(model: nn.Module, ckpt_path: str | Path,
     ck = torch.load(path, map_location='cpu', weights_only=False)
     src = _find_state_dict(ck)
 
-    n_blocks = len(model.blocks)
-    dim = model.dim
-    mapped, problems = build_block_state_dict(src, n_blocks, dim)
+    # ``model`` may be an ``ICCFlow`` (which holds the DiT as ``.net``) or the
+    # DiT itself.  Resolve once so the rest of the function is layout-agnostic.
+    net = getattr(model, 'net', model)
+    n_blocks = len(net.blocks)
+    dim = int(net.dim)
+    layout = str(getattr(net, 'attn_layout', 'full'))
+    mapped, problems = build_block_state_dict(src, n_blocks, dim, layout)
 
-    target = model.state_dict()
+    # Load into the DiT itself, not the wrapper: ``mapped`` keys are relative to
+    # ``ICC3DDiT`` (``blocks.i...``), while ``ICCFlow``'s state_dict prefixes
+    # everything with ``net.``.
+    target = net.state_dict()
     shape_bad = [k for k, t in mapped.items()
                  if k in target and tuple(t.shape) != tuple(target[k].shape)]
     if shape_bad:
@@ -143,11 +196,17 @@ def load_voldit_blocks(model: nn.Module, ckpt_path: str | Path,
             f'mismatches, e.g. {shape_bad[:3]}. Check width/depth/heads.'
         )
 
-    missing, unexpected = model.load_state_dict(mapped, strict=False)
-    # 只关心 block 范围内的 missing/unexpected
-    block_missing = [k for k in missing if k.startswith('blocks.')]
+    missing, unexpected = net.load_state_dict(mapped, strict=False)
+    # Only care about missing/unexpected *inside* the blocks.  In the factored
+    # layout the time branch is deliberately NOT loaded (VolDiT has no temporal
+    # axis), so its parameters are expected to stay at their random init.
+    def _expected_untouched(key: str) -> bool:
+        return layout == 'factored' and '.attn_t.' in key
+
+    block_missing = [k for k in missing
+                     if k.startswith('blocks.') and not _expected_untouched(k)]
     report = dict(loaded=len(mapped), skipped_problems=problems,
-                  shape_mismatch=shape_bad,
+                  shape_mismatch=shape_bad, layout=layout,
                   missing_outside_blocks=len([k for k in missing
                                               if not k.startswith('blocks.')]),
                   unexpected=[k for k in unexpected],
@@ -155,19 +214,23 @@ def load_voldit_blocks(model: nn.Module, ckpt_path: str | Path,
                   source=str(path))
     if verbose:
         print(f'[init] VolDiT blocks <- {path}')
-        print(f'[init]   loaded {report["loaded"]} tensors '
-              f'({n_blocks} blocks x 10 tensors)')
+        print(f'[init]   layout {layout}, loaded {report["loaded"]} tensors')
         print(f'[init]   dimensions: depth={n_blocks} width={dim} '
-              f'heads={model.blocks[0].attn.heads}')
+              f'heads={net.blocks[0].attn_s.heads if layout == "factored" else net.blocks[0].attn.heads}')
         print(f'[init]   skipped (by design): pos_embed / x_embedder / '
               f't_embedder / y_embedder / final_layer')
+        if layout == 'factored':
+            print('[init]   factored: attention -> attn_s (space); time branch '
+                  'kept at random init with ZERO adaLN gate')
         print(f'[init]   missing outside blocks: {report["missing_outside_blocks"]}'
               f' (stem/head/t_embed/adaLN_out -- expected)')
+        if problems:
+            print(f'[WARN] mapping problems: {problems[:3]}')
         if block_missing:
             print(f'[WARN] block tensors NOT loaded: {block_missing}')
         if report['unexpected']:
             print(f'[WARN] unexpected keys: {report["unexpected"]}')
-    if block_missing or report['unexpected']:
+    if block_missing or report['unexpected'] or problems:
         raise RuntimeError('partial block load -- refusing to continue silently')
     return report
 

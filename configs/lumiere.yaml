@@ -26,6 +26,14 @@ enc_channels: [32, 64, 128, 256]
 depth: 6                 # DiT-S / VolDiT-XS use 6; D_crit ~ W^0.44 ~ 11.5 @ W=256
 width: 384
 heads: 6                 # head_dim = 64, fixed across all DiT sizes
+# 注意力布局（设计 B）：
+#   full     —— 一次全局自注意力，序列 = (V+1)×144 个 token（默认）
+#   factored —— 因式分解时空注意力：时间轴在 (V+1) 个体积间做 attention
+#               （1 维 RoPE 占满 head 64 维 = 32 个频率对，比 full 的 8 个高 4×），
+#               空间轴在每个体积的 144 个位置间做 attention（3 维 RoPE，32/16/16）。
+#   ⚠️ factored 会 +27% 参数（每块两套 qkv/proj，adaLN 从 6d 变 9d）。
+#   详见 docs/EXPERIMENT_PLAN.md §4。
+attn_layout: full
 mlp_ratio: 4.0
 dropout: 0.0
 drop_path: 0.1           # stochastic depth (per-sample whole-branch skip)

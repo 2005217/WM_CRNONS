@@ -92,8 +92,8 @@ def main() -> int:
                     enc_channels=(16, 32, 64, 128), dec_channels=(64, 32, 16, 8),
                     depth=2, width=64, heads=4, drop_path=0.1)
     resp = model.training_step(batch)
-    check('training_step 产出有限损失', bool(torch.isfinite(resp['loss'])),
-          f"{float(resp['loss']):.4f}")
+    check('training_step 产出有限损失', bool(torch.isfinite(resp['loss'].detach())),
+          f"{float(resp['loss'].detach()):.4f}")
     resp['loss'].backward()
     check('梯度非零', any(p.grad is not None and p.grad.abs().sum() > 0
                           for p in model.parameters()))
