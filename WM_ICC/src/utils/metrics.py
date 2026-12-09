@@ -96,6 +96,70 @@ def nanmean(x: torch.Tensor) -> float:
     return float(x[ok].mean())
 
 
+# ------------------------------------------------------- image-quality metrics
+# Reimplemented to match WM_CRONOS's tools/audit_lumiere_npy.py::ssim3d and the
+# ``psnr`` there (10*log10(1/mse), i.e. data_range = 1.0), so numbers are
+# directly comparable with the CRONOS/BioFlow tables. The window is a separable
+# Gaussian with sigma=1.5 / truncate=3.5 and **edge (replicate) padding**, which
+# is what skimage's ``gaussian_weights=True`` does.
+
+def _gauss_kernel1d(sigma: float = 1.5, truncate: float = 3.5) -> torch.Tensor:
+    r = int(truncate * sigma + 0.5)
+    x = torch.arange(-r, r + 1, dtype=torch.float64)
+    g = torch.exp(-(x ** 2) / (2 * sigma ** 2))
+    return (g / g.sum()).to(torch.float32)
+
+
+def _sep_blur3d(x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """(B,C,D,H,W) Gaussian blur, separable over D/H/W, replicate padding."""
+    b, c = x.shape[:2]
+    r = g.numel() // 2
+    out = x
+    for axis in (2, 3, 4):          # D, H, W
+        shape = [1, 1, 1, 1, 1]
+        shape[axis] = -1
+        k = g.to(out.device, out.dtype).view(*shape).expand(c, 1, *shape[2:])
+        # F.pad takes (W_l,W_r, H_l,H_r, D_l,D_r)
+        pad = [0, 0, 0, 0, 0, 0]
+        idx = {4: 0, 3: 2, 2: 4}[axis]
+        pad[idx] = r
+        pad[idx + 1] = r
+        out = torch.nn.functional.conv3d(torch.nn.functional.pad(
+            out, pad, mode='replicate'), k, groups=c)
+    return out
+
+
+def psnr(pred: torch.Tensor, gt: torch.Tensor,
+         mask: torch.Tensor | None = None, data_range: float = 1.0) -> torch.Tensor:
+    """Per-case PSNR in dB with ``data_range=1.0`` (WM_CRONOS convention)."""
+    m = mse(pred, gt, mask)
+    tiny = torch.full_like(m, 1e-12)
+    return 10.0 * torch.log10((data_range ** 2) / torch.maximum(m, tiny))
+
+
+def ssim3d(pred: torch.Tensor, gt: torch.Tensor,
+           data_range: float = 1.0) -> torch.Tensor:
+    """Per-case 3-D SSIM, global mean over voxels.
+
+    **No mask parameter on purpose**: with a mask the "volume" becomes a 1-D
+    vector of voxels and a spatial window is meaningless. Callers must pass the
+    full volume; the ROI version is reported as NaN.
+    """
+    g = _gauss_kernel1d()
+    x, y = pred.float(), gt.float()
+    mu_x, mu_y = _sep_blur3d(x, g), _sep_blur3d(y, g)
+    mu_x2, mu_y2, mu_xy = mu_x * mu_x, mu_y * mu_y, mu_x * mu_y
+    sx = _sep_blur3d(x * x, g) - mu_x2
+    sy = _sep_blur3d(y * y, g) - mu_y2
+    sxy = _sep_blur3d(x * y, g) - mu_xy
+    c1 = (0.01 * data_range) ** 2
+    c2 = (0.03 * data_range) ** 2
+    num = (2 * mu_xy + c1) * (2 * sxy + c2)
+    den = (mu_x2 + mu_y2 + c1) * (sx + sy + c2)
+    return (num / den).reshape(x.shape[0], -1).mean(1)
+
+
+
 def win_rate(
     pred: torch.Tensor,
     gt: torch.Tensor,
@@ -139,16 +203,33 @@ def summarise(
     mse_a = mse(anchor, gt, mask)
     cc = change_correlation(pred, gt, anchor, mask)
     wr = win_rate(pred, gt, anchor, mask)
+    ps = psnr(pred, gt, mask)
+    ps_a = psnr(anchor, gt, mask)
+    # SSIM needs a 3-D window; on a masked (flattened) region it is not defined,
+    # so the ROI call deliberately reports NaN and n=0 instead of a meaningless
+    # number. This keeps the key present so callers do not need special cases.
+    if mask is None:
+        ss = ssim3d(pred, gt)
+        ss_a = ssim3d(anchor, gt)
+    else:
+        ss = torch.full_like(mse_p, float('nan'))
+        ss_a = torch.full_like(mse_a, float('nan'))
     return {
         'nrmse': nanmean(nrm_p),
         'nrmse_anchor': nanmean(nrm_a),
         'mse': nanmean(mse_p),
         'mse_anchor': nanmean(mse_a),
+        'psnr': nanmean(ps),
+        'psnr_anchor': nanmean(ps_a),
+        'ssim': nanmean(ss),
+        'ssim_anchor': nanmean(ss_a),
         'change_corr': nanmean(cc),
         'win_rate': float(wr.item()),
         # valid-case counts, used as aggregation weights
         'nrmse_n': int(torch.isfinite(nrm_p).sum().item()),
         'mse_n': int(torch.isfinite(mse_p).sum().item()),
+        'psnr_n': int(torch.isfinite(ps).sum().item()),
+        'ssim_n': int(torch.isfinite(ss).sum().item()),
         'change_corr_n': int(torch.isfinite(cc).sum().item()),
         # win_rate is a fraction, not a mean: its weight is the case count
         'win_rate_n': int(torch.isfinite(mse_p).sum().item()),

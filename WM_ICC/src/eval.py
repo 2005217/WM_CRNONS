@@ -88,19 +88,27 @@ def build_model(cfg: dict) -> ICCFlow:
 @torch.no_grad()
 def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
              n_steps: int, baselines: tuple[str, ...] = tuple(BASELINES),
-             value_range: tuple[float, float] | None = None):
+             value_range: tuple[float, float] | None = None,
+             image_dir=None, max_save: int = 8):
     """Return ``(summary, per_case_rows)``.
 
     ``value_range`` is forwarded to the ``linear`` baseline only (see
     ``utils.baselines.baseline_linear``).  ``None`` = no clamp, which is right
     for LUMIERE: its normalised intensities span about ``[-0.38, 1.37]``, not
     ``[0, 1]`` -- a hardcoded clamp there would silently handicap the baseline.
+
+    ``image_dir`` (a Path) turns on the per-case PNG montage dump (see
+    ``save_case_montage``); ``max_save`` caps how many cases are written.
     """
     keys = None
     acc: dict[str, list] = {}
     rows: list[dict] = []
     n_cases = 0
     n_empty_roi = 0
+    n_saved = 0
+    if image_dir is not None:
+        from pathlib import Path as _P
+        _P(image_dir).mkdir(parents=True, exist_ok=True)
 
     for batch in loader:
         batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
@@ -178,6 +186,25 @@ def evaluate(model: ICCFlow, loader: DataLoader, device: torch.device,
                     row[f'{name}_change_corr_roi'] = float('nan')
             rows.append(row)
 
+        # ---- optional image dump: one montage PNG per case
+        if image_dir is not None and n_saved < max_save:
+            for i in range(b):
+                if n_saved >= max_save:
+                    break
+                tag = (f'p{int(batch["patient"][i]):03d}'
+                       f'_w{int(batch["target_week"][i]):03d}'
+                       f'_dt{int(dt[i].item()):03d}')
+                try:
+                    save_case_montage(image_dir, tag,
+                                      preds['model'][i:i + 1], gt[i:i + 1],
+                                      preds['source'][i:i + 1],
+                                      anchor[i:i + 1], roi[i:i + 1])
+                    n_saved += 1
+                except Exception as exc:  # noqa: BLE001 - 不要因为存图失败毁掉评估
+                    if n_saved == 0:
+                        print(f'[WARN] 存 PNG 失败: {type(exc).__name__}: {exc}')
+                    n_saved += 1
+
     def nanavg(pairs):
         num, den = 0.0, 0
         for val, cnt in pairs:
@@ -246,9 +273,9 @@ def delta_t_sweep(model: ICCFlow, loader: DataLoader, device: torch.device,
 
 
 def markdown_table(summary: dict, names: tuple[str, ...]) -> str:
-    head = ('| method | nrmse(full) | nrmse(ROI) | change_corr(full) | '
-            'change_corr(ROI) | win_rate |')
-    sep = '|---|---|---|---|---|---|'
+    head = ('| method | nrmse(full) | nrmse(ROI) | psnr(full) | ssim(full) | '
+            'change_corr(full) | change_corr(ROI) | win_rate |')
+    sep = '|---|---|---|---|---|---|---|---|'
     lines = [head, sep]
     for name in names:
         def g(k):
@@ -259,9 +286,121 @@ def markdown_table(summary: dict, names: tuple[str, ...]) -> str:
             return 'n/a' if not (isinstance(val, float) and math.isfinite(val)) else f'{val:.4f}'
         wr = summary.get(f'win_rate_{name}_full', float('nan'))
         wr_s = 'n/a' if not (isinstance(wr, float) and math.isfinite(wr)) else f'{wr:.3f}'
-        lines.append(f'| {name} | {g("nrmse")} | {gr("nrmse")} | '
-                     f'{g("change_corr")} | {gr("change_corr")} | {wr_s} |')
+        lines.append(f'| {name} | {g("nrmse")} | {gr("nrmse")} | {g("psnr")} | '
+                     f'{g("ssim")} | {g("change_corr")} | {gr("change_corr")} | {wr_s} |')
     return '\n'.join(lines)
+
+
+# ------------------------------------------------------------------ image dump
+def _png_gray(path, arr) -> None:
+    """Write an 8-bit grayscale PNG with no third-party dependency.
+
+    ``arr`` is a uint8 (H, W) array. PNG needs zlib (stdlib) and a CRC per
+    chunk; both are trivial, and this avoids requiring matplotlib/PIL on the
+    server just to look at a prediction.
+    """
+    import struct
+    import zlib
+    h, w = arr.shape
+    raw = b''.join(b'\x00' + arr[i].tobytes() for i in range(h))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (struct.pack('>I', len(data)) + tag + data
+                + struct.pack('>I', zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    png = (b'\x89PNG\r\n\x1a\n'
+           + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 0, 0, 0, 0))
+           + chunk(b'IDAT', zlib.compress(raw, 6))
+           + chunk(b'IEND', b''))
+    with open(path, 'wb') as f:
+        f.write(png)
+
+
+def _u8(x, lo: float, hi: float):
+    """Normalise to 0..255 uint8 using a fixed (lo, hi) window."""
+    import numpy as np
+    y = (np.asarray(x, dtype=np.float32) - lo) / max(float(hi - lo), 1e-6)
+    return (np.clip(y, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _upsample2(a):
+    """Nearest 2x upsample so a 96x64 slice is legible without matplotlib."""
+    import numpy as np
+    return np.repeat(np.repeat(np.asarray(a), 2, axis=0), 2, axis=1)
+
+
+# 5x7 bitmap font, only the glyphs needed for the montage labels. Kept inline so
+# the image dump never depends on matplotlib/PIL being installed on the server.
+_FONT = {
+    'A': ('.###.', '#...#', '#...#', '#####', '#...#', '#...#', '#...#'),
+    'C': ('.###.', '#...#', '#....', '#....', '#....', '#...#', '.###.'),
+    'D': ('####.', '#...#', '#...#', '#...#', '#...#', '#...#', '####.'),
+    'E': ('#####', '#....', '#....', '####.', '#....', '#....', '#####'),
+    'F': ('#####', '#....', '#....', '####.', '#....', '#....', '#....'),
+    'G': ('.###.', '#...#', '#....', '#.###', '#...#', '#...#', '.###.'),
+    'I': ('#####', '..#..', '..#..', '..#..', '..#..', '..#..', '#####'),
+    'O': ('.###.', '#...#', '#...#', '#...#', '#...#', '#...#', '.###.'),
+    'P': ('####.', '#...#', '#...#', '####.', '#....', '#....', '#....'),
+    'R': ('####.', '#...#', '#...#', '####.', '#.#..', '#..#.', '#...#'),
+    'S': ('.####', '#....', '#....', '.###.', '....#', '....#', '####.'),
+    'T': ('#####', '..#..', '..#..', '..#..', '..#..', '..#..', '..#..'),
+    'U': ('#...#', '#...#', '#...#', '#...#', '#...#', '#...#', '.###.'),
+    ' ': ('.....', '.....', '.....', '.....', '.....', '.....', '.....'),
+}
+
+
+def _stamp_text(img, text: str, x: int, y: int, scale: int = 2) -> None:
+    """Draw ``text`` into a uint8 (H,W) array in place, black box + white glyphs."""
+    import numpy as np
+    w = len(text) * 6 * scale
+    h = 7 * scale
+    img[y:y + h + 2 * scale, x:x + w + 2 * scale] = 0
+    for ci, ch in enumerate(text.upper()):
+        glyph = _FONT.get(ch, _FONT[' '])
+        gx = x + scale + ci * 6 * scale
+        for ry, rowstr in enumerate(glyph):
+            for rx, bit in enumerate(rowstr):
+                if bit == '#':
+                    img[y + scale + ry * scale: y + scale + (ry + 1) * scale,
+                        gx + rx * scale: gx + (rx + 1) * scale] = 255
+
+
+def save_case_montage(out_dir, tag: str, pred, gt, src, anchor, roi, n_slices: int = 5):
+    """One PNG per case: rows = [target, source, prediction, |pred-target|],
+    columns = ``n_slices`` axial slices through the tumour (or evenly spaced).
+
+    Intensity window is fixed from the **target** percentiles and reused for
+    every panel, so panels are directly comparable. Each row is labelled with a
+    built-in bitmap font (no matplotlib/PIL needed).
+    """
+    import numpy as np
+
+    def v(t):
+        a = t.detach().float().cpu().numpy()
+        return a[0, 0] if a.ndim == 5 else a
+
+    g, p, s, an = v(gt), v(pred), v(src), v(anchor)
+    r = v(roi) > 0 if roi is not None else None
+    lo, hi = float(np.percentile(g, 1)), float(np.percentile(g, 99))
+    diff = np.abs(p - g)
+    dhi = float(np.percentile(diff, 99.5)) or 1e-6
+
+    d = g.shape[0]
+    if r is not None and r.any():
+        idx = np.where(r.any(axis=(1, 2)))[0]
+        sl = np.linspace(int(idx.min()), int(idx.max()), n_slices).round().astype(int)
+    else:
+        sl = np.linspace(d * 0.2, d * 0.8, n_slices).round().astype(int)
+
+    panels = (('TARGET', g, (lo, hi)), ('SOURCE', s, (lo, hi)),
+              ('PRED', p, (lo, hi)), ('DIFF', diff, (0.0, dhi)))
+    rows = []
+    for name, vol, win in panels:
+        row = np.concatenate([_upsample2(_u8(vol[i], *win)) for i in sl], axis=1)
+        _stamp_text(row, name, 4, 4, scale=2)
+        rows.append(row)
+    montage = np.concatenate(rows, axis=0)
+    _png_gray(out_dir / f'{tag}.png', montage)
 
 
 def main(argv=None) -> int:
@@ -284,6 +423,12 @@ def main(argv=None) -> int:
                     help='clamp the LINEAR baseline to [LO,HI]. Default: no '
                          'clamp, which is right for LUMIERE (its intensities '
                          'are not in [0,1]).')
+    ap.add_argument('--save-images', default=None, metavar='DIR',
+                    help='dump one PNG montage per case into DIR '
+                         '(rows: target / source / prediction / |pred-target|). '
+                         'No extra dependency needed.')
+    ap.add_argument('--max-save', type=int, default=8,
+                    help='how many cases to dump when --save-images is on')
     ap.add_argument('--force', action='store_true',
                     help='overwrite an existing --out directory')
     args = ap.parse_args(argv)
@@ -346,7 +491,10 @@ def main(argv=None) -> int:
         dl_eval = dl
 
     summary, rows = evaluate(model, dl_eval, device, n_steps, baselines,
-                             value_range=vr)
+                             value_range=vr,
+                             image_dir=(Path(args.save_images)
+                                        if args.save_images else None),
+                             max_save=int(args.max_save))
     dt = delta_t_sweep(model, dl, device, n_steps,
                        max_batches=int(args.dtime_batches))
 
